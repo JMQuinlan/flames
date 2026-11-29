@@ -263,7 +263,8 @@ def _frame(args):
         lev = ds.index.max_level
         has = lambda f: ("boxlib", f) in ds.field_list
         o = {"t": float(ds.current_time), "name": os.path.basename(pf), "mtime": os.path.getmtime(pf),
-             "octant": bool(np.all(sym[:dim])), "dim": dim, "dx": dx}
+             "octant": bool(np.all(sym[:dim])), "dim": dim, "dx": dx,
+             "cen": [float(v) for v in cen]}                    # analysis centre (gas centroid on non-mirrored axes)
         # ---- eta = 0.5 (and band) radius along the ray: +x from the centre, half a cell off-axis --
         off = 0.5 * dx
         a = [cen[0], cen[1] + off, (cen[2] + off) if dim == 3 else cen[2]]

@@ -75,8 +75,13 @@ FIG.update(font_size=FONT, label_size=FONT, tick_size=FONT, legend_size=FONT, ti
 LEG = dict(columnspacing=0.9, handlelength=1.8, handletextpad=0.4, labelspacing=0.25, borderaxespad=0.2)
 
 
+TITLE = None               # title format override (06Exp R0 sweep), keys pa_kPa, R0_um
+
+
 def paper_title(C):
     """Figure title of every 06 figure, e.g. 'Cattaneo et al. (2025), 142 kPa Comparison'."""
+    if TITLE:
+        return TITLE % dict(pa_kPa=C.pa / 1e3, R0_um=C.R0 * 1e6)
     return "Cattaneo et al. (2025), %.0f kPa Comparison" % (C.pa / 1e3)
 
 
@@ -268,7 +273,10 @@ def solve_cattaneo(pa, env, t_end, t_start=-1e-6, P=None, return_p=False):
 # =========================================================================================== #
 def load_experiment(which, shift_us=EXP_SHIFT_US, quantity="radius"):
     """(t [s], R [m]) of the Fig. 2a Source Data on the simulation time axis (which = "hi" | "lo").
-    quantity="displacement" returns the Fig. 2c centroid displacement instead."""
+    quantity="displacement" returns the Fig. 2c centroid displacement instead.  which = None: no experiment (empty
+    arrays; the 06Exp R0 sweep bubbles have no measured R(t))."""
+    if which is None:
+        return np.array([]), np.array([])
     case = "hiPa" if which == "hi" else "loPa"
     try:
         import h5py
@@ -573,8 +581,9 @@ def make_figure(case_tag, C, sim, models, exp, out_stem, xlim, zoom, rvol_norm=F
         ax.plot(Xs(ts[m]), sim["R_eta"][m] * um, "-^", color=S["c_eta"], lw=S["lw_sim"], ms=S["ms_sim"] + 0.2, zorder=3,
                 markevery=me, label=r"Num. $R(\eta = 0.5)$")
         te, Re = exp; m = mk(te)
-        ax.plot(X(te[m]), Re[m] * um, "o", color=S["c_exp"], mfc=S["c_exp"] if hi else "white", mew=0.7,
-                ms=S["ms_exp"], label="Experiment", zorder=5)
+        if len(te):
+            ax.plot(X(te[m]), Re[m] * um, "o", color=S["c_exp"], mfc=S["c_exp"] if hi else "white", mew=0.7,
+                    ms=S["ms_exp"], label="Experiment", zorder=5)
         ax.set_xlim(t0, t1)
         ax.grid(True, which="major", color="0.88", lw=0.5, zorder=0)   # light background grid
         ax.set_axisbelow(True)

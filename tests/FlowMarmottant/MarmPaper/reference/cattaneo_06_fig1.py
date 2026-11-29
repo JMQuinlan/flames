@@ -51,15 +51,20 @@ def load_fig1(case_tag):
 # =========================================================================================== #
 #  Simulation side view
 # =========================================================================================== #
-def _project(T, azim):
-    """Triangles (n, 3, 3) [m, about the gas centroid] -> screen (n, 3, 2) [um] of the side view (level camera at
-    azimuth azim, orthographic, z flipped so the substrate is at the bottom), depth (n,) towards the viewer and the
-    shading of _draw_3d_side."""
+def _view(azim):
+    """Unit vectors (towards the viewer, screen horizontal) of the level side-view camera at azimuth azim [deg]."""
     az = np.radians(azim)
-    view = np.array([np.cos(az), np.sin(az), 0.0])
-    side = np.array([-np.sin(az), np.cos(az), 0.0])
+    return np.array([np.cos(az), np.sin(az), 0.0]), np.array([-np.sin(az), np.cos(az), 0.0])
+
+
+def _project(T, azim, flip=True):
+    """Triangles (n, 3, 3) [m, about the gas centroid] -> screen (n, 3, 2) [um] of the side view (level camera at
+    azimuth azim, orthographic; flip: z flipped so the substrate is at the bottom, as Fig. 1; flip=False keeps it at
+    the top, as Extended Data Fig. 3), depth (n,) towards the viewer and the shading of _draw_3d_side."""
+    view, side = _view(azim)
     P = T.astype(float) * 1e6
-    P[:, :, 2] *= -1.0
+    if flip:
+        P[:, :, 2] *= -1.0
     n = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
     n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-30
     n *= np.where(np.einsum("ij,ij->i", n, P.mean(1)) < 0, -1.0, 1.0)[:, None]
@@ -91,18 +96,65 @@ def _silhouette(XY, res):
     return segs, c
 
 
+def _eta_box(ds, half, centre):
+    """Finest-level eta on a box +-half about `centre` (full 3-D), liquid (eta = 1) outside the domain, as
+    cattaneo_06_gif._surface: (E, x0 = position of E[0, 0, 0] relative to the centre [m], dx [m])."""
+    dx = G._finest_dx(ds)
+    dle = np.array([float(v) for v in ds.domain_left_edge])
+    nf = np.array(ds.domain_dimensions) * 2 ** ds.index.max_level
+    m = np.array([int(np.ceil(half / dx[a])) + 1 for a in range(3)])
+    ic = np.floor((centre - dle) / dx).astype(int)
+    i0, i1 = ic - m, ic + m + 1
+    c0, c1 = np.maximum(i0, 0), np.minimum(i1, nf)
+    E = G._cgrid(ds, ds.index.max_level, c0, c1 - c0, (G.FIELD_E,))[G.FIELD_E]
+    E = np.pad(E, [(c0[a] - i0[a], i1[a] - c1[a]) for a in range(3)], mode="constant", constant_values=1.0)
+    return np.clip(E, 0.0, 1.0), dle + (i0 + 0.5) * dx - centre, dx
+
+
+def _midplane(E, x0, dx, azim, flip, levels, half):
+    """eta = level contours on the vertical plane through the centre that faces the camera (spanned by the screen
+    horizontal and z): {level: list of (m, 2) polylines [um]} in the screen coordinates of _project, i.e. the cut
+    through the middle of the bubble, which shows what the silhouette hides (a jet inside the bubble)."""
+    from scipy.ndimage import map_coordinates
+    _, side = _view(azim)
+    h = 0.5 * float(np.min(dx))
+    u = np.arange(-half, half + h / 2, h)
+    U, V = np.meshgrid(u, u)                                  # rows = v (z), columns = u (side)
+    P = U[..., None] * side + V[..., None] * np.array([0.0, 0.0, 1.0])
+    idx = [(P[..., a] - x0[a]) / dx[a] for a in range(3)]
+    S = map_coordinates(E, idx, order=1, mode="constant", cval=1.0)
+    y = -u if flip else u
+    fig = matplotlib.figure.Figure()
+    ax = fig.add_subplot()
+    out = {}
+    for lv in levels:
+        if not (S.min() < lv < S.max()):
+            out[lv] = []; continue
+        cs = ax.contour(u * 1e6, y * 1e6, S, levels=[lv])
+        out[lv] = [sg for sg in cs.allsegs[0] if len(sg) > 3]
+    return out
+
+
 def _side_frame(args):
-    pf, half, azim, levels, res = args
+    pf, half, azim, levels, res = args[:5]
+    flip = args[5] if len(args) > 5 else True
     ds = _yt().load(pf)
     centre = G.gas_centroid(ds)
-    out = dict(t=float(ds.current_time), wall=float(ds.domain_right_edge[2]) - centre[2], lv={})
+    out = dict(t=float(ds.current_time), wall=float(ds.domain_right_edge[2]) - centre[2], centre=np.array(centre, float),
+               lv={})
     for lv in levels:
         T = G._surface(ds, "full", half, centre, lv)
         if T is None or not len(T):
             out["lv"][lv] = None; continue
-        XY, depth, lam, spec = _project(T, azim)
+        XY, depth, lam, spec = _project(T, azim, flip)
         segs, c = _silhouette(XY, res)
         out["lv"][lv] = dict(XY=XY, depth=depth, lam=lam, spec=spec, segs=segs, c=c)
+    if len(args) > 6 and args[6]:                              # midplane cut (Extended Data Fig. 3 overlays)
+        E, x0, dx = _eta_box(ds, half, centre)
+        mid = _midplane(E, x0, dx, azim, flip, levels, half)
+        for lv in levels:
+            if out["lv"].get(lv) is not None:
+                out["lv"][lv]["mid"] = mid.get(lv, [])
     return out
 
 
@@ -215,7 +267,7 @@ def fig_compare(E, frames, lv, color, title, out_stem, S, formats):
         fig.text((x0 - 0.06) / W, (y + tw / 2) / H, who, rotation=90, ha="right", va="center", fontsize=S["label_size"])
     # legend line under the title: what the simulated frames show
     from matplotlib.patches import Patch
-    h = [Patch(facecolor=color, edgecolor="none", label=r"Num. $\eta$ = %g isosurface (side view)" % lv),
+    h = [Patch(facecolor=color, edgecolor="none", label=r"Num. $\eta$ = %g Isosurface" % lv),
          Patch(facecolor=G.GIF["wall_color"], edgecolor=G.GIF["wall_edge"], lw=0.8, label="Substrate")]
     fig.legend(handles=h, loc="center", bbox_to_anchor=(0.5 + 0.5 * x0 / W, 1 - (F1["title_h"] + F1["legend_h"] / 2) / H),
                ncol=2, frameon=False, fontsize=S["legend_size"], handlelength=1.4, **{k: v for k, v in cc.LEG.items() if k != "handlelength"})
@@ -245,7 +297,7 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats):
                  fontsize=S["label_size"])
     from matplotlib.lines import Line2D
     h = [Line2D([], [], color=F1["outline"], lw=F1["outline_lw"],
-                label=r"Num. $\eta$ = %g outline (side view, centred on the experimental bubble)" % lv)]
+                label=r"Num. $\eta$ = %g Outline" % lv)]
     fig.legend(handles=h, loc="center", bbox_to_anchor=(0.5 + 0.5 * x0 / W, 1 - (F1["title_h"] + F1["legend_h"] / 2) / H),
                ncol=1, frameon=False, fontsize=S["legend_size"], **cc.LEG)
     fig.text(0.5 + 0.5 * x0 / W, 1 - 0.04 / H, title, ha="center", va="top", fontsize=S["title_size"])

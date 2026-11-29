@@ -398,8 +398,9 @@ def _draw_R(ax, ctx, t_now):
     inw = lambda t: (t * um + off >= w0 - 0.05) & (t * um + off <= w1 + 0.05)
     te, Re = ctx["exp"]
     m = inw(te)
-    ax.plot(te[m] * um + off, Re[m] * um, "o", color=S["c_exp"], mfc=S["c_exp"] if ctx["hi"] else "white", mew=0.9,
-            ms=S["ms_exp"] + 0.6, label="Experiment", zorder=5)
+    if len(te):                                                            # R0 sweep: no measured R(t)
+        ax.plot(te[m] * um + off, Re[m] * um, "o", color=S["c_exp"], mfc=S["c_exp"] if ctx["hi"] else "white", mew=0.9,
+                ms=S["ms_exp"] + 0.6, label="Experiment", zorder=5)
     tc, Rc = ctx["catt"]
     m = inw(tc)
     ax.plot(tc[m] * um + off, Rc[m] * um, "-.", color=S["c_catt"], lw=1.2, label="Cattaneo model")

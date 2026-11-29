@@ -183,6 +183,10 @@ def add_args(ap):
     g.add_argument("--no-pmap", action="store_true", help="skip the pressure map")
     g.add_argument("--no-fig1", action="store_true",
                    help="skip the Cattaneo Fig. 1c/d frame comparison (<stem>_fig1, <stem>_fig1_overlay, + _eta035)")
+    g.add_argument("--no-ed3", action="store_true",
+                   help="skip the Cattaneo Extended Data Fig. 3 overlays (<stem>_ed3<panel>_overlay, cattaneo_06_ed3.py)")
+    g.add_argument("--ed3", default=None, metavar="P,P",
+                   help="Extended Data Fig. 3 panels to draw (a, b_con, b_par, c; default: those within 3%% of the run R0)")
     g.add_argument("--pmap-rmax", type=float, default=4.0, metavar="N", help="pressure-map radius range in R0 (default 4)")
     return g
 
@@ -222,6 +226,12 @@ def post(a, C, plotdir, figdir, sim, case_tag="hi"):
             cattaneo_06_fig1.fig1_figures(a, C, plotdir, figdir, case_tag)
         else:
             print("  [fig1] %s geometry: the Fig. 1 comparison needs the full bubble, skipped" % geom)
+    if not getattr(a, "no_ed3", True):
+        if geom == "full":
+            import cattaneo_06_ed3
+            cattaneo_06_ed3.ed3_figures(a, C, plotdir, figdir, names=a.ed3.split(",") if a.ed3 else None)
+        else:
+            print("  [ed3] %s geometry: the Extended Data Fig. 3 comparison needs the full bubble, skipped" % geom)
     if a.no_pmap:
         return
     if geom != "full":
