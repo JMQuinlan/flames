@@ -47,6 +47,7 @@ USAGE
                 interface-area / vaporization-rate plots) into <out>/Paper (+ <out>/Paper.tar.gz).  Reads the
                 existing _cache (no plotfile is re-read when the cache is current), so it takes minutes.
   --paper-figs  regex on the PAPER_FIGS names, e.g. --paper-figs "Ma3"
+  --paper-cols  frames per row for every paper figure (1 = one column stepping down in time, 2 = 2 x 2 grid)
   --paper-csv   only the area / vaporization paper plots, from Analysis/tables/TimeSeries.csv (runs anywhere)
 
 CONVENTIONS
@@ -715,15 +716,18 @@ def draw_cmp(job):
 #   kind "split": one run, top / bottom fields of SPLITS[field]
 #   view: "zoom" (the *_Zoom GIF views, as in the paper so far) or "view" (whole liquid extent)
 #   hy:   optional half-height of every frame [D] (crops the empty top/bottom of the zoom view)
-#   width: printed width [in]; the frames are stacked, so the height follows from the view aspect ratio
+#   xw:   optional frame width [D], measured from the left edge of the view (= just ahead of the liquid's leading edge)
+#   width: printed width [in]; the height follows from the view aspect ratio
+#   cols: frames per row (default 1 = one column, stepping down in time; 2 = 2 x 2 grid, about half the height)
 PAPER_FIGS = {
+    # first figure shows the initial condition (t/t* ~ 0.06); the others start at t/t* ~ 1.4 (frame 36)
     "Ma1.47":       dict(kind="cmp", vap="C5_D10um_Ms1.47_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
-    "Ma2.00":       dict(kind="cmp", vap="C5_D10um_Ms2_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
-    "Ma3.00":       dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
+    "Ma2.00":       dict(kind="cmp", vap="C5_D10um_Ms2_N100_vap_long", field="density", view="zoom", frames=[36, 51, 85, 121]),
+    "Ma3.00":       dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_long", field="density", view="zoom", frames=[36, 51, 85, 121]),
     "Ma3.00Pair":   dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_pair_long", field="density", view="zoom",
-                         frames=[3, 36, 51, 85, 121, 171]),
+                         frames=[36, 51, 85, 121, 171]),
     "MassTransfer": dict(kind="split", vap="C5_D10um_Ms3_N100_vap_long", field="VapRate-MassFraction", view="zoom",
-                         frames=[3, 51, 85, 121]),
+                         frames=[36, 51, 85, 121]),
 }
 PAPER_WIDTH = 6.5          # [in] AIAA text width
 PAPER_MAXH = 8.6           # [in] tallest figure; wider views are narrowed to fit
@@ -752,12 +756,14 @@ def _paper_frames(spec):
             pv, pn, xc, h, v = V[min(n, len(V) - 1)]
             rv, rn = dv.iloc[iv_of[pv]], dn.iloc[in_of[pn]]
             out.append((load_win(Cv["cache"][pv]), Cv, load_win(Cn["cache"][pn]), Cn, rv["ul"], rn["ul"],
-                        (xc - h) / Cv["D"], (xc + h) / Cv["D"], spec.get("hy") or v / Cv["D"], _ptime(Cv, rv["t"])))
+                        (xc - h) / Cv["D"], ((xc - h) / Cv["D"] + spec["xw"]) if spec.get("xw") else (xc + h) / Cv["D"],
+                        spec.get("hy") or v / Cv["D"], _ptime(Cv, rv["t"])))
     else:
         for n in spec["frames"]:
             r = dv.iloc[min(n, len(dv) - 1)]; W = load_win(Cv["cache"][r["plotfile"]])
             xc, h, v = r[f"{tag}_xc"], r[f"{tag}_half"], r[f"{tag}_hy"]
-            out.append((W, Cv, W, Cv, r["ul"], r["ul"], (xc - h) / Cv["D"], (xc + h) / Cv["D"], spec.get("hy") or v / Cv["D"],
+            x0 = (xc - h) / Cv["D"]; x1 = x0 + spec["xw"] if spec.get("xw") else (xc + h) / Cv["D"]
+            out.append((W, Cv, W, Cv, r["ul"], r["ul"], x0, x1, spec.get("hy") or v / Cv["D"],
                         _ptime(Cv, r["t"])))
     return out
 
@@ -769,16 +775,18 @@ def draw_paper(job):
             F = _paper_frames(spec); n = len(F)
             top, bot = (spec["field"], spec["field"]) if spec["kind"] == "cmp" else SPLITS[spec["field"]]
             two_cb = top != bot
-            # geometry [in]: left label margin, right colorbar margin, gaps between stacked frames
-            L, Rm, T, B, G = 0.50, (1.05 if two_cb else 0.85), 0.08, 0.38, 0.30
+            # geometry [in]: left label margin, right colorbar margin, gaps between frames (vertical G, horizontal GX)
+            nc = int(spec.get("cols", 1)); nr = -(-n // nc)
+            L, Rm, T, B, G, GX = 0.50, (1.05 if two_cb else 0.85), 0.08, 0.38, 0.30, 0.42
             asp = max(f[8] / (0.5 * (f[7] - f[6])) for f in F)            # frame height / width (same for all frames)
-            W = spec.get("width", PAPER_WIDTH); pw = W - L - Rm; ph = pw * asp
-            H = T + B + n * ph + (n - 1) * G
+            W = spec.get("width", PAPER_WIDTH); pw = (W - L - Rm - (nc - 1) * GX) / nc; ph = pw * asp
+            H = T + B + nr * ph + (nr - 1) * G
             if H > PAPER_MAXH:                                              # too tall: narrow the frames, keep fonts
-                ph = (PAPER_MAXH - T - B - (n - 1) * G) / n; pw = ph / asp; W = pw + L + Rm; H = PAPER_MAXH
+                ph = (PAPER_MAXH - T - B - (nr - 1) * G) / nr; pw = ph / asp; W = nc * pw + (nc - 1) * GX + L + Rm; H = PAPER_MAXH
             fig = plt.figure(figsize=(W, H)); axs = []
             for k, (Wt, Ct, Wb, Cb, ult, ulb, x0, x1, hy, tl) in enumerate(F):
-                ax = fig.add_axes([L / W, (H - T - (k + 1) * ph - k * G) / H, pw / W, ph / H]); axs.append(ax)
+                ri, ci = divmod(k, nc)
+                ax = fig.add_axes([(L + ci * (pw + GX)) / W, (H - T - (ri + 1) * ph - ri * G) / H, pw / W, ph / H]); axs.append(ax)
                 ax.set_facecolor("#d9d9d9")
                 ect = "r" if top == "schlieren" else "w"; ecb = "k" if bot == "massfrac" else ("r" if bot == "schlieren" else "w")
                 imt, lt = _half(ax, Wt, top, Ct, Ct["lim"], False, ult, ect)
@@ -788,15 +796,15 @@ def draw_paper(job):
                     except Exception: pass
                 ax.axhline(0, color="w", lw=0.6, ls="--" if spec["kind"] == "cmp" else ":")
                 ax.set_xlim(x0, x1); ax.set_ylim(-hy, hy); ax.set_aspect("equal", adjustable="box")
-                ax.set_ylabel(r"$y/D$", labelpad=1)
-                if k == n - 1: ax.set_xlabel(r"$x/D$", labelpad=1)
+                if ci == 0: ax.set_ylabel(r"$y/D$", labelpad=1)
+                if ri == nr - 1 or k + nc >= n: ax.set_xlabel(r"$x/D$", labelpad=1)
                 ax.tick_params(pad=1.5)
                 box = dict(boxstyle="round,pad=0.15", fc="#3a3a3a", ec="none")
                 ax.text(0.012, 0.955, tl, transform=ax.transAxes, va="top", ha="left", color="w", fontsize=8, bbox=box)
                 if k == 0 and spec["kind"] == "cmp":
                     ax.text(0.988, 0.955, "Vaporization On", transform=ax.transAxes, va="top", ha="right", color="w", fontsize=7, bbox=box)
                     ax.text(0.988, 0.045, "Vaporization Off", transform=ax.transAxes, va="bottom", ha="right", color="w", fontsize=7, bbox=box)
-            ytop = axs[0].get_position().y1; ybot = axs[-1].get_position().y0; cx = (L + pw + 0.10) / W; cw = 0.10 / W
+            ytop = axs[0].get_position().y1; ybot = min(a.get_position().y0 for a in axs); cx = (L + nc * pw + (nc - 1) * GX + 0.10) / W; cw = 0.10 / W
             if two_cb:
                 mid = 0.5 * (ytop + ybot); g = 0.15 / H
                 c1 = fig.add_axes([cx, mid + g / 2, cw, ytop - mid - g / 2]); fig.colorbar(imt, cax=c1).set_label(lt)
@@ -1155,6 +1163,7 @@ def main():
     ap.add_argument("--paper", action="store_true",
                     help="draw only the paper figures (PAPER_FIGS + area/vaporization plots) from the cache into <out>/Paper")
     ap.add_argument("--paper-figs", default=None, help="regex on the PAPER_FIGS names to draw (default: all)")
+    ap.add_argument("--paper-cols", type=int, default=None, help="frames per row for every paper figure (1 = column, 2 = grid)")
     ap.add_argument("--paper-csv", default=None,
                     help="only the area/vaporization paper plots, from a TimeSeries.csv (no plotfiles needed)")
     a = ap.parse_args()
@@ -1322,9 +1331,10 @@ def main():
         global _PAPER
         for name, (C, df) in series.items(): C["lim"] = limits(C, df)
         _PAPER = dict(series=series, pairs=pairs, cmpviews=cmpviews)
-        pdir = os.path.join(out, "Paper"); T1 = time.time()
+        pdir = os.path.join(out, "Paper" + (f"_cols{a.paper_cols}" if a.paper_cols else "")); T1 = time.time()
         if "zoom" not in tags: log("  [paper] run without --no-zoom: the paper figures use the zoom views")
-        todo = [(n, s_, pdir) for n, s_ in PAPER_FIGS.items() if (not a.paper_figs or re.search(a.paper_figs, n))
+        figs = {n: (dict(s_, cols=a.paper_cols) if a.paper_cols else s_) for n, s_ in PAPER_FIGS.items()}
+        todo = [(n, s_, pdir) for n, s_ in figs.items() if (not a.paper_figs or re.search(a.paper_figs, n))
                 and s_["vap"] in series and (s_["kind"] == "split" or any(v == s_["vap"] for v, _ in pairs))]
         skip = [n for n in PAPER_FIGS if n not in [t[0] for t in todo] and (not a.paper_figs or re.search(a.paper_figs, n))]
         log(f"\nPAPER FIGURES -> {pdir}: {', '.join(t[0] for t in todo) or 'none'}" + (f"  (skipped, runs not found: {', '.join(skip)})" if skip else ""))
@@ -1334,7 +1344,7 @@ def main():
         with open(os.path.join(pdir, "paper_log.txt"), "w") as fh: fh.write("\n".join(LOG) + "\n")
         if not a.no_tar:
             import tarfile
-            with tarfile.open(pdir.rstrip("/") + ".tar.gz", "w:gz") as tf: tf.add(pdir, arcname="Paper")
+            with tarfile.open(pdir.rstrip("/") + ".tar.gz", "w:gz") as tf: tf.add(pdir, arcname=os.path.basename(pdir))
             log(f"  wrote {pdir.rstrip('/')}.tar.gz")
         return
 
