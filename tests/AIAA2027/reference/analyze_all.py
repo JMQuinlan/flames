@@ -712,6 +712,7 @@ def draw_cmp(job):
 # ================================================================================================================
 # Each entry is one paper figure: a column of frames (one per plotfile index = frame number of the GIF frames, i.e.
 # frames/<kind>_Zoom/NNNN.png), drawn at its printed width so every font is PAPER_RC["font.size"] on the page.
+#   taus: t/t* of each frame (the nearest plotfile; overrides `frames`, which are GIF frame numbers = plotfile indices)
 #   kind "cmp":   vaporization ON (top half) vs OFF (bottom half), field `field`, of the vap run `vap` and its pair
 #   kind "split": one run, top / bottom fields of SPLITS[field]
 #   view: "zoom" (the *_Zoom GIF views, as in the paper so far) or "view" (whole liquid extent)
@@ -719,15 +720,17 @@ def draw_cmp(job):
 #   xw:   optional frame width [D], measured from the left edge of the view (= just ahead of the liquid's leading edge)
 #   width: printed width [in]; the height follows from the view aspect ratio
 #   cols: frames per row (default 1 = one column, stepping down in time; 2 = 2 x 2 grid, about half the height)
+PAPER_TAUS = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]          # t/t* of the 8 frames (2 columns x 4 rows)
 PAPER_FIGS = {
-    # first figure shows the initial condition (t/t* ~ 0.06); the others start at t/t* ~ 1.4 (frame 36)
-    "Ma1.47":       dict(kind="cmp", vap="C5_D10um_Ms1.47_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
-    "Ma2.00":       dict(kind="cmp", vap="C5_D10um_Ms2_N100_vap_long", field="density", view="zoom", frames=[36, 51, 85, 121]),
-    "Ma3.00":       dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_long", field="density", view="zoom", frames=[36, 51, 85, 121]),
-    "Ma3.00Pair":   dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_pair_long", field="density", view="zoom",
-                         frames=[36, 51, 85, 121, 171]),
-    "MassTransfer": dict(kind="split", vap="C5_D10um_Ms3_N100_vap_long", field="VapRate-MassFraction", view="zoom",
-                         frames=[36, 51, 85, 121]),
+    # frames picked by t/t* (nearest plotfile); the first figure starts at the initial condition (t/t* ~ 0)
+    "Ma1.47":       dict(kind="cmp", vap="C5_D10um_Ms1.47_N100_vap_long", field="density", view="zoom", cols=2,
+                         taus=[0.0] + PAPER_TAUS[:-1]),
+    "Ma2.00":       dict(kind="cmp", vap="C5_D10um_Ms2_N100_vap_long", field="density", view="zoom", cols=2, taus=PAPER_TAUS),
+    "Ma3.00":       dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_long", field="density", view="zoom", cols=2, taus=PAPER_TAUS),
+    "Ma3.00Pair":   dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_pair_long", field="density", view="zoom", cols=2,
+                         taus=PAPER_TAUS[:-1] + [7.0]),
+    "MassTransfer": dict(kind="split", vap="C5_D10um_Ms3_N100_vap_long", field="VapRate-MassFraction", view="zoom", cols=2,
+                         taus=PAPER_TAUS),
 }
 PAPER_WIDTH = 6.5          # [in] AIAA text width
 PAPER_MAXH = 8.6           # [in] tallest figure; wider views are narrowed to fit
@@ -748,6 +751,8 @@ def _paper_frames(spec):
     """[(W_top, C_top, W_bot, C_bot, ul_top, ul_bot, x0, x1, hy, t-label)] for one paper figure, from _PAPER state"""
     P = _PAPER; series = P["series"]; tag = spec.get("view", "zoom")
     Cv, dv = series[spec["vap"]]; out = []
+    if spec.get("taus") is not None:
+        tv = dv["tau"].to_numpy(); spec = dict(spec, frames=[int(np.argmin(np.abs(tv - q))) for q in spec["taus"]])
     if spec["kind"] == "cmp":
         nn = next(n for v, n in P["pairs"] if v == spec["vap"]); Cn, dn = series[nn]
         V = P["cmpviews"][(spec["vap"], nn, tag)]
@@ -800,10 +805,10 @@ def draw_paper(job):
                 if ri == nr - 1 or k + nc >= n: ax.set_xlabel(r"$x/D$", labelpad=1)
                 ax.tick_params(pad=1.5)
                 box = dict(boxstyle="round,pad=0.15", fc="#3a3a3a", ec="none")
-                ax.text(0.012, 0.955, tl, transform=ax.transAxes, va="top", ha="left", color="w", fontsize=8, bbox=box)
+                ax.text(0.988, 0.955, tl, transform=ax.transAxes, va="top", ha="right", color="w", fontsize=8, bbox=box)
                 if k == 0 and spec["kind"] == "cmp":
-                    ax.text(0.988, 0.955, "Vaporization On", transform=ax.transAxes, va="top", ha="right", color="w", fontsize=7, bbox=box)
-                    ax.text(0.988, 0.045, "Vaporization Off", transform=ax.transAxes, va="bottom", ha="right", color="w", fontsize=7, bbox=box)
+                    ax.text(0.012, 0.955, "Vap. On", transform=ax.transAxes, va="top", ha="left", color="w", fontsize=7, bbox=box)
+                    ax.text(0.012, 0.045, "Vap. Off", transform=ax.transAxes, va="bottom", ha="left", color="w", fontsize=7, bbox=box)
             ytop = axs[0].get_position().y1; ybot = min(a.get_position().y0 for a in axs); cx = (L + nc * pw + (nc - 1) * GX + 0.10) / W; cw = 0.10 / W
             if two_cb:
                 mid = 0.5 * (ytop + ybot); g = 0.15 / H
