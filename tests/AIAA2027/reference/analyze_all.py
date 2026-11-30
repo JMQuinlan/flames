@@ -25,6 +25,7 @@ USAGE
   python3 analyze_all.py [ROOT] [--out DIR] [--nproc 8] [--every 1] [--only REGEX] [--skip REGEX]
                          [--maxpix 2000] [--no-frames] [--no-gifs] [--redo]
                          [--no-zoom] [--movie gif|mp4|both] [--no-tar] [--no-tar-frames]
+                         [--paper [--paper-figs REGEX]] [--paper-csv TimeSeries.csv]
   ROOT    folder to scan (default /mmfs1/home/ttryon/flames/bin/tests/AIAA2027, else the repo's bin/tests/AIAA2027)
   --out   output folder (default ROOT/Analysis)
   --nproc worker processes for the read pass and for drawing (default 8; processes, not threads, because the
@@ -42,6 +43,11 @@ USAGE
                   <out>_frames.tar     the per-frame PNGs of every GIF/MP4 (frames/<kind>/0000.png ...), for the paper
                 all without _cache/
   --no-tar-frames  skip <out>_frames.tar (the frames are still kept in the output folder)
+  --paper       draw ONLY the paper figures (PAPER_FIGS: stacked frames, no titles, fonts at print size; plus the
+                interface-area / vaporization-rate plots) into <out>/Paper (+ <out>/Paper.tar.gz).  Reads the
+                existing _cache (no plotfile is re-read when the cache is current), so it takes minutes.
+  --paper-figs  regex on the PAPER_FIGS names, e.g. --paper-figs "Ma3"
+  --paper-csv   only the area / vaporization paper plots, from Analysis/tables/TimeSeries.csv (runs anywhere)
 
 CONVENTIONS
   eta = 1 gas, 0 liquid.  Liquid mass = int rho_eta1 dA; vaporization rate = int Vap_dot_rho dA (>= 0, liquid lost);
@@ -700,6 +706,167 @@ def draw_cmp(job):
         plt.close("all"); return f"{png}: {e!r}"
 
 
+# ================================================================================================================
+# PAPER FIGURES (--paper): journal-size frames drawn from the cache, no titles, fonts at print size
+# ================================================================================================================
+# Each entry is one paper figure: a column of frames (one per plotfile index = frame number of the GIF frames, i.e.
+# frames/<kind>_Zoom/NNNN.png), drawn at its printed width so every font is PAPER_RC["font.size"] on the page.
+#   kind "cmp":   vaporization ON (top half) vs OFF (bottom half), field `field`, of the vap run `vap` and its pair
+#   kind "split": one run, top / bottom fields of SPLITS[field]
+#   view: "zoom" (the *_Zoom GIF views, as in the paper so far) or "view" (whole liquid extent)
+#   hy:   optional half-height of every frame [D] (crops the empty top/bottom of the zoom view)
+#   width: printed width [in]; the frames are stacked, so the height follows from the view aspect ratio
+PAPER_FIGS = {
+    "Ma1.47":       dict(kind="cmp", vap="C5_D10um_Ms1.47_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
+    "Ma2.00":       dict(kind="cmp", vap="C5_D10um_Ms2_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
+    "Ma3.00":       dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_long", field="density", view="zoom", frames=[3, 51, 85, 121]),
+    "Ma3.00Pair":   dict(kind="cmp", vap="C5_D10um_Ms3_N100_vap_pair_long", field="density", view="zoom",
+                         frames=[3, 36, 51, 85, 121, 171]),
+    "MassTransfer": dict(kind="split", vap="C5_D10um_Ms3_N100_vap_long", field="VapRate-MassFraction", view="zoom",
+                         frames=[3, 51, 85, 121]),
+}
+PAPER_WIDTH = 6.5          # [in] AIAA text width
+PAPER_MAXH = 8.6           # [in] tallest figure; wider views are narrowed to fit
+PAPER_DPI = 300
+PAPER_RC = {"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8, "ytick.labelsize": 8, "legend.fontsize": 8,
+            "axes.titlesize": 9, "axes.linewidth": 0.6, "xtick.major.width": 0.6, "ytick.major.width": 0.6,
+            "xtick.major.size": 2.5, "ytick.major.size": 2.5, "axes.grid": False, "savefig.bbox": "standard"}
+C_LEFT, C_RIGHT = "#08306b", "#e34a33"    # twin axes: dark blue (prints ~black), medium red (prints ~50 % gray)
+
+
+def _ptime(C, t):
+    """short time stamp for the paper frames: t/t* = 1.98 (303 ns)"""
+    ns = t * 1e9
+    return (f"$t/t^* = {tau_of(C, t):.2f}$ ({ns:.0f} ns)") if C["shock"] else f"$t$ = {ns:.0f} ns"
+
+
+def _paper_frames(spec):
+    """[(W_top, C_top, W_bot, C_bot, ul_top, ul_bot, x0, x1, hy, t-label)] for one paper figure, from _PAPER state"""
+    P = _PAPER; series = P["series"]; tag = spec.get("view", "zoom")
+    Cv, dv = series[spec["vap"]]; out = []
+    if spec["kind"] == "cmp":
+        nn = next(n for v, n in P["pairs"] if v == spec["vap"]); Cn, dn = series[nn]
+        V = P["cmpviews"][(spec["vap"], nn, tag)]
+        iv_of = {p_: k for k, p_ in enumerate(dv["plotfile"])}; in_of = {p_: k for k, p_ in enumerate(dn["plotfile"])}
+        for n in spec["frames"]:
+            pv, pn, xc, h, v = V[min(n, len(V) - 1)]
+            rv, rn = dv.iloc[iv_of[pv]], dn.iloc[in_of[pn]]
+            out.append((load_win(Cv["cache"][pv]), Cv, load_win(Cn["cache"][pn]), Cn, rv["ul"], rn["ul"],
+                        (xc - h) / Cv["D"], (xc + h) / Cv["D"], spec.get("hy") or v / Cv["D"], _ptime(Cv, rv["t"])))
+    else:
+        for n in spec["frames"]:
+            r = dv.iloc[min(n, len(dv) - 1)]; W = load_win(Cv["cache"][r["plotfile"]])
+            xc, h, v = r[f"{tag}_xc"], r[f"{tag}_half"], r[f"{tag}_hy"]
+            out.append((W, Cv, W, Cv, r["ul"], r["ul"], (xc - h) / Cv["D"], (xc + h) / Cv["D"], spec.get("hy") or v / Cv["D"],
+                        _ptime(Cv, r["t"])))
+    return out
+
+
+def draw_paper(job):
+    name, spec, outdir = job
+    try:
+        with plt.rc_context(PAPER_RC):
+            F = _paper_frames(spec); n = len(F)
+            top, bot = (spec["field"], spec["field"]) if spec["kind"] == "cmp" else SPLITS[spec["field"]]
+            two_cb = top != bot
+            # geometry [in]: left label margin, right colorbar margin, gaps between stacked frames
+            L, Rm, T, B, G = 0.50, (1.05 if two_cb else 0.85), 0.08, 0.38, 0.30
+            asp = max(f[8] / (0.5 * (f[7] - f[6])) for f in F)            # frame height / width (same for all frames)
+            W = spec.get("width", PAPER_WIDTH); pw = W - L - Rm; ph = pw * asp
+            H = T + B + n * ph + (n - 1) * G
+            if H > PAPER_MAXH:                                              # too tall: narrow the frames, keep fonts
+                ph = (PAPER_MAXH - T - B - (n - 1) * G) / n; pw = ph / asp; W = pw + L + Rm; H = PAPER_MAXH
+            fig = plt.figure(figsize=(W, H)); axs = []
+            for k, (Wt, Ct, Wb, Cb, ult, ulb, x0, x1, hy, tl) in enumerate(F):
+                ax = fig.add_axes([L / W, (H - T - (k + 1) * ph - k * G) / H, pw / W, ph / H]); axs.append(ax)
+                ax.set_facecolor("#d9d9d9")
+                ect = "r" if top == "schlieren" else "w"; ecb = "k" if bot == "massfrac" else ("r" if bot == "schlieren" else "w")
+                imt, lt = _half(ax, Wt, top, Ct, Ct["lim"], False, ult, ect)
+                imb, lb = _half(ax, Wb, bot, Cb, Cb["lim"], True, ulb, ecb)
+                for c in ax.collections:                                    # thinner eta contours at print size
+                    try: c.set_linewidth(np.asarray(c.get_linewidth(), float) * 0.6)
+                    except Exception: pass
+                ax.axhline(0, color="w", lw=0.6, ls="--" if spec["kind"] == "cmp" else ":")
+                ax.set_xlim(x0, x1); ax.set_ylim(-hy, hy); ax.set_aspect("equal", adjustable="box")
+                ax.set_ylabel(r"$y/D$", labelpad=1)
+                if k == n - 1: ax.set_xlabel(r"$x/D$", labelpad=1)
+                ax.tick_params(pad=1.5)
+                box = dict(boxstyle="round,pad=0.15", fc="#3a3a3a", ec="none")
+                ax.text(0.012, 0.955, tl, transform=ax.transAxes, va="top", ha="left", color="w", fontsize=8, bbox=box)
+                if k == 0 and spec["kind"] == "cmp":
+                    ax.text(0.988, 0.955, "Vaporization On", transform=ax.transAxes, va="top", ha="right", color="w", fontsize=7, bbox=box)
+                    ax.text(0.988, 0.045, "Vaporization Off", transform=ax.transAxes, va="bottom", ha="right", color="w", fontsize=7, bbox=box)
+            ytop = axs[0].get_position().y1; ybot = axs[-1].get_position().y0; cx = (L + pw + 0.10) / W; cw = 0.10 / W
+            if two_cb:
+                mid = 0.5 * (ytop + ybot); g = 0.15 / H
+                c1 = fig.add_axes([cx, mid + g / 2, cw, ytop - mid - g / 2]); fig.colorbar(imt, cax=c1).set_label(lt)
+                c2 = fig.add_axes([cx, ybot, cw, mid - ybot - g / 2]); fig.colorbar(imb, cax=c2).set_label(lb)
+            else:
+                c1 = fig.add_axes([cx, ybot, cw, ytop - ybot]); fig.colorbar(imt, cax=c1).set_label(lt)
+            for c in fig.axes[n:]: c.tick_params(labelsize=8, width=0.6, length=2.5)
+            os.makedirs(outdir, exist_ok=True); st = os.path.join(outdir, name)
+            fig.savefig(st + ".png", dpi=PAPER_DPI); fig.savefig(st + ".eps"); plt.close(fig)
+        return None
+    except Exception as e:
+        plt.close("all"); return f"{name}: {e!r}\n{traceback.format_exc()}"
+
+
+PAPER_AREA_CASES = [("C5_D10um_Ms1.47_N100_vap_long", r"$M_s = 1.47$"), ("C5_D10um_Ms2_N100_vap_long", r"$M_s = 2$"),
+                    ("C5_D10um_Ms3_N100_vap_long", r"$M_s = 3$")]
+
+
+def paper_area_vap(dfs, outdir):
+    """Interface area and vaporization rate vs t/t*: one figure per Mach number (single column, 3.4 in) and all three
+    side by side (text width, shared scales).  dfs: {case name: DataFrame with tau, A_ratio, mdot_norm}."""
+    os.makedirs(outdir, exist_ok=True)
+    have = [(n, l) for n, l in PAPER_AREA_CASES if n in dfs]
+    if not have: return
+    def _clip(df):
+        df = df[df["tau"] >= 0.0]; return df["tau"].to_numpy(), df["A_ratio"].to_numpy(), df["mdot_norm"].to_numpy() * 1e3
+    amax = max(np.nanmax(_clip(dfs[n])[1]) for n, _ in have) * 1.12; rmax = max(np.nanmax(_clip(dfs[n])[2]) for n, _ in have) * 1.15
+    with plt.rc_context(PAPER_RC):
+        LA, LR = r"Interface Area $A/A_0$", r"Vaporization Rate $\dot m\, t^*/m_0$ [$\times 10^{-3}$]"
+        for n, lab in have:                                        # single panels
+            t, A, R = _clip(dfs[n])
+            fig, a1 = plt.subplots(figsize=(3.4, 2.45)); a2 = a1.twinx()
+            a1.plot(t, A, color=C_LEFT, lw=1.3, label=r"$A/A_0$"); a2.plot(t, R, color=C_RIGHT, lw=1.3, ls="--", label=r"$\dot m\, t^*/m_0$")
+            a1.set_xlabel(r"$t/t^*$", labelpad=1); a1.set_ylabel(LA, color=C_LEFT); a2.set_ylabel(LR, color=C_RIGHT)
+            a1.tick_params(axis="y", colors=C_LEFT); a2.tick_params(axis="y", colors=C_RIGHT)
+            a1.set_xlim(0, 8); a1.set_ylim(0.9, np.nanmax(A) * 1.12); a2.set_ylim(0, np.nanmax(R) * 1.15); a1.grid(color="0.9", lw=0.4)
+            a1.text(0.97, 0.95, lab, transform=a1.transAxes, va="top", ha="right", fontsize=8)
+            fig.tight_layout(pad=0.3)
+            st = os.path.join(outdir, "Area_vs_VapRate_" + n.split("_")[2]); fig.savefig(st + ".png", dpi=PAPER_DPI); fig.savefig(st + ".eps"); plt.close(fig)
+        fig, axs = plt.subplots(1, len(have), figsize=(PAPER_WIDTH, 2.3), sharey=True)
+        axs = np.atleast_1d(axs); twins = []
+        for k, (ax, (n, lab)) in enumerate(zip(axs, have)):
+            t, A, R = _clip(dfs[n]); a2 = ax.twinx(); twins.append(a2)
+            ax.plot(t, A, color=C_LEFT, lw=1.3); a2.plot(t, R, color=C_RIGHT, lw=1.3, ls="--")
+            ax.set_xlim(0, 8); ax.set_ylim(0.9, amax); a2.set_ylim(0, rmax); ax.grid(color="0.9", lw=0.4)
+            ax.set_xlabel(r"$t/t^*$", labelpad=1); ax.tick_params(axis="y", colors=C_LEFT); a2.tick_params(axis="y", colors=C_RIGHT)
+            ax.text(0.96, 0.95, lab, transform=ax.transAxes, va="top", ha="right", fontsize=8)
+            if k == 0: ax.set_ylabel(r"$A/A_0$", color=C_LEFT)
+            if k < len(have) - 1: a2.set_yticklabels([])
+            else: a2.set_ylabel(r"$\dot m\, t^*/m_0$ [$\times 10^{-3}$]", color=C_RIGHT)
+        from matplotlib.lines import Line2D
+        fig.legend([Line2D([], [], color=C_LEFT, lw=1.3), Line2D([], [], color=C_RIGHT, lw=1.3, ls="--")],
+                   [r"Interface area $A/A_0$", r"Vaporization rate $\dot m\, t^*/m_0$"], loc="upper center", ncol=2,
+                   frameon=False, bbox_to_anchor=(0.5, 1.0))
+        fig.tight_layout(pad=0.3, rect=(0, 0, 1, 0.9)); fig.subplots_adjust(wspace=0.12)
+        st = os.path.join(outdir, "Area_vs_VapRate_Mach"); fig.savefig(st + ".png", dpi=PAPER_DPI); fig.savefig(st + ".eps"); plt.close(fig)
+
+
+_PAPER = {}
+
+
+def limits(C, df):
+    """colour scales of one run (shared by every frame of the run)"""
+    lim = dict(p=3.0, u=C["u2"] if C["shock"] else max(1.0, float(np.nanmax(np.abs(df["ul"])))),
+               T=(min(C["T1"], 280.0), (C["T0_stag"] * 1.05 if C["shock"] else float(df["T_g_max"].max()))),
+               M=2.0, rho=(np.log10(C["rho1"]) - 0.3, np.log10(C["rho_l"]) + 0.1), vap=max(float(df["vapmax_win"].max()), 1e-30))
+    lim["w"] = float(np.nanmedian(df["vort99"])) * C["D"] / lim["u"] if lim["u"] > 0 else 1.0
+    return lim
+
+
 def find_ffmpeg():
     import shutil
     exe = shutil.which("ffmpeg")
@@ -985,7 +1152,16 @@ def main():
     ap.add_argument("--no-zoom", action="store_true")
     ap.add_argument("--movie", choices=["gif", "mp4", "both"], default="mp4")
     ap.add_argument("--no-tar", action="store_true"); ap.add_argument("--no-tar-frames", action="store_true")
+    ap.add_argument("--paper", action="store_true",
+                    help="draw only the paper figures (PAPER_FIGS + area/vaporization plots) from the cache into <out>/Paper")
+    ap.add_argument("--paper-figs", default=None, help="regex on the PAPER_FIGS names to draw (default: all)")
+    ap.add_argument("--paper-csv", default=None,
+                    help="only the area/vaporization paper plots, from a TimeSeries.csv (no plotfiles needed)")
     a = ap.parse_args()
+    if a.paper_csv:
+        import pandas as pd
+        d = pd.read_csv(a.paper_csv); outp = a.out or os.path.join(os.path.dirname(os.path.abspath(a.paper_csv)), "Paper")
+        paper_area_vap({c: g.sort_values("tau") for c, g in d.groupby("case")}, outp); print("wrote", outp); return
     root = a.root or next((r for r in ("/mmfs1/home/ttryon/flames/bin/tests/AIAA2027",
                                        os.path.join(os.path.dirname(os.path.dirname(AIAA_SRC)), "bin", "tests", "AIAA2027"))
                            if os.path.isdir(r)), ".")
@@ -1142,6 +1318,25 @@ def main():
         if C["shock"]: sweeps.setdefault((C["group"], C["layout"], C["vap"]), []).append((C, df))
     sweeps = {k: v for k, v in sweeps.items() if len(v) >= 2}
     log(f"\n{len(pairs)} vaporization on/off pair(s), {len(sweeps)} Mach sweep(s)")
+    if a.paper:
+        global _PAPER
+        for name, (C, df) in series.items(): C["lim"] = limits(C, df)
+        _PAPER = dict(series=series, pairs=pairs, cmpviews=cmpviews)
+        pdir = os.path.join(out, "Paper"); T1 = time.time()
+        if "zoom" not in tags: log("  [paper] run without --no-zoom: the paper figures use the zoom views")
+        todo = [(n, s_, pdir) for n, s_ in PAPER_FIGS.items() if (not a.paper_figs or re.search(a.paper_figs, n))
+                and s_["vap"] in series and (s_["kind"] == "split" or any(v == s_["vap"] for v, _ in pairs))]
+        skip = [n for n in PAPER_FIGS if n not in [t[0] for t in todo] and (not a.paper_figs or re.search(a.paper_figs, n))]
+        log(f"\nPAPER FIGURES -> {pdir}: {', '.join(t[0] for t in todo) or 'none'}" + (f"  (skipped, runs not found: {', '.join(skip)})" if skip else ""))
+        for e in [e for e in pool_map(draw_paper, todo, a.nproc, "paper figures") if e]: log(f"  [paper error] {e}")
+        paper_area_vap({n: df for n, (C, df) in series.items()}, pdir)
+        log(f"  paper figures done in {time.time() - T1:.0f} s")
+        with open(os.path.join(pdir, "paper_log.txt"), "w") as fh: fh.write("\n".join(LOG) + "\n")
+        if not a.no_tar:
+            import tarfile
+            with tarfile.open(pdir.rstrip("/") + ".tar.gz", "w:gz") as tf: tf.add(pdir, arcname="Paper")
+            log(f"  wrote {pdir.rstrip('/')}.tar.gz")
+        return
 
     # ---------------- frames (parallel) ----------------
     T1 = time.time(); frame_jobs, gif_jobs, cmp_jobs = [], [], []
@@ -1151,11 +1346,7 @@ def main():
     me = os.path.getmtime(os.path.abspath(__file__))
     for name, (C, df) in series.items():
         C["outdir"] = os.path.join(out, C["group"], name); os.makedirs(C["outdir"], exist_ok=True)
-        lim = dict(p=3.0, u=C["u2"] if C["shock"] else max(1.0, float(np.nanmax(np.abs(df["ul"])))),
-                   T=(min(C["T1"], 280.0), (C["T0_stag"] * 1.05 if C["shock"] else float(df["T_g_max"].max()))),
-                   M=2.0, rho=(np.log10(C["rho1"]) - 0.3, np.log10(C["rho_l"]) + 0.1), vap=max(float(df["vapmax_win"].max()), 1e-30))
-        lim["w"] = float(np.nanmedian(df["vort99"])) * C["D"] / lim["u"] if lim["u"] > 0 else 1.0
-        C["lim"] = lim
+        lim = C["lim"] = limits(C, df)
         kinds = [k for k in SPLITS if (k != "VapRate-MassFraction" or C["vap"])]
         rows = list(range(0, len(df), a.every)) + ([len(df) - 1] if (len(df) - 1) % a.every else [])
         for tag in tags:

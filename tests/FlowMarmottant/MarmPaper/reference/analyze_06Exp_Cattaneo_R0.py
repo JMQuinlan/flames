@@ -46,7 +46,7 @@ if __name__ == "__main__":
     deck = os.path.normpath(os.path.join(_HERE, "..", "input_" + name))
     if not os.path.isfile(deck):
         sys.exit("no deck %s (make_06Exp_R0_decks.py %.2f writes it)" % (deck, r0))
-    cc.TITLE = "06Exp, R0 = %(R0_um).2f µm, %(pa_kPa).0f kPa"
+    cc.TITLE = r"06Exp, $R_0$ = %(R0_um).2f µm, %(pa_kPa).0f kPa"
     cc.main(case_tag=None, deck=deck,
             default_output="/mmfs1/home/ttryon/flames/bin/tests/FlowMarmottant/MarmPaper/output_" + name,
             stem=name, zoom_default=[3.0, 6.0],
