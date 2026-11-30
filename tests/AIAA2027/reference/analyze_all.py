@@ -742,9 +742,8 @@ C_LEFT, C_RIGHT = "#08306b", "#e34a33"    # twin axes: dark blue (prints ~black)
 
 
 def _ptime(C, t):
-    """short time stamp for the paper frames: t/t* = 1.98 (303 ns)"""
-    ns = t * 1e9
-    return (f"$t/t^* = {tau_of(C, t):.2f}$ ({ns:.0f} ns)") if C["shock"] else f"$t$ = {ns:.0f} ns"
+    """time stamp for the paper frames: simulation time in ns (frames are still picked by t/t*)"""
+    return f"$t = {t * 1e9:.0f}$ ns"
 
 
 def _paper_frames(spec):
@@ -829,42 +828,45 @@ PAPER_AREA_CASES = [("C5_D10um_Ms1.47_N100_vap_long", r"$M_s = 1.47$"), ("C5_D10
 
 
 def paper_area_vap(dfs, outdir):
-    """Interface area and vaporization rate vs t/t*: one figure per Mach number (single column, 3.4 in) and all three
-    side by side (text width, shared scales).  dfs: {case name: DataFrame with tau, A_ratio, mdot_norm}."""
+    """Interface area and vaporization rate vs time [ns] (simulation time, from shock impact on): one figure per Mach
+    number (single column, 3.4 in) and all three side by side (text width, shared y scales).
+    dfs: {case name: DataFrame with t [s], tau, A_ratio, mdot [kg/m/s], m_l [kg/m]}."""
     os.makedirs(outdir, exist_ok=True)
     have = [(n, l) for n, l in PAPER_AREA_CASES if n in dfs]
     if not have: return
     def _clip(df):
-        df = df[df["tau"] >= 0.0]; return df["tau"].to_numpy(), df["A_ratio"].to_numpy(), df["mdot_norm"].to_numpy() * 1e3
+        m0 = float(df["m_l"].iloc[0]); df = df[df["tau"] >= 0.0]
+        return df["t"].to_numpy() * 1e9, df["A_ratio"].to_numpy(), df["mdot"].to_numpy() / m0 * 1e-9 * 1e6   # [1e-6 / ns]
     amax = max(np.nanmax(_clip(dfs[n])[1]) for n, _ in have) * 1.12; rmax = max(np.nanmax(_clip(dfs[n])[2]) for n, _ in have) * 1.15
+    LR = r"$\dot m/m_0$ [$10^{-6}$ ns$^{-1}$]"
     with plt.rc_context(PAPER_RC):
-        LA, LR = r"Interface Area $A/A_0$", r"Vaporization Rate $\dot m\, t^*/m_0$ [$\times 10^{-3}$]"
         for n, lab in have:                                        # single panels
             t, A, R = _clip(dfs[n])
             fig, a1 = plt.subplots(figsize=(3.4, 2.45)); a2 = a1.twinx()
-            a1.plot(t, A, color=C_LEFT, lw=1.3, label=r"$A/A_0$"); a2.plot(t, R, color=C_RIGHT, lw=1.3, ls="--", label=r"$\dot m\, t^*/m_0$")
-            a1.set_xlabel(r"$t/t^*$", labelpad=1); a1.set_ylabel(LA, color=C_LEFT); a2.set_ylabel(LR, color=C_RIGHT)
+            a1.plot(t, A, color=C_LEFT, lw=1.3); a2.plot(t, R, color=C_RIGHT, lw=1.3, ls="--")
+            a1.set_xlabel(r"$t$ [ns]", labelpad=1); a1.set_ylabel(r"Interface Area $A/A_0$", color=C_LEFT)
+            a2.set_ylabel(LR, color=C_RIGHT)
             a1.tick_params(axis="y", colors=C_LEFT); a2.tick_params(axis="y", colors=C_RIGHT)
-            a1.set_xlim(0, 8); a1.set_ylim(0.9, np.nanmax(A) * 1.12); a2.set_ylim(0, np.nanmax(R) * 1.15); a1.grid(color="0.9", lw=0.4)
+            a1.set_xlim(0, t[-1]); a1.set_ylim(0.9, np.nanmax(A) * 1.12); a2.set_ylim(0, np.nanmax(R) * 1.15); a1.grid(color="0.9", lw=0.4)
             a1.text(0.97, 0.95, lab, transform=a1.transAxes, va="top", ha="right", fontsize=8)
             fig.tight_layout(pad=0.3)
             st = os.path.join(outdir, "Area_vs_VapRate_" + n.split("_")[2]); fig.savefig(st + ".png", dpi=PAPER_DPI); fig.savefig(st + ".eps"); plt.close(fig)
         fig, axs = plt.subplots(1, len(have), figsize=(PAPER_WIDTH, 2.3), sharey=True)
-        axs = np.atleast_1d(axs); twins = []
+        axs = np.atleast_1d(axs)
         for k, (ax, (n, lab)) in enumerate(zip(axs, have)):
-            t, A, R = _clip(dfs[n]); a2 = ax.twinx(); twins.append(a2)
+            t, A, R = _clip(dfs[n]); a2 = ax.twinx()
             ax.plot(t, A, color=C_LEFT, lw=1.3); a2.plot(t, R, color=C_RIGHT, lw=1.3, ls="--")
-            ax.set_xlim(0, 8); ax.set_ylim(0.9, amax); a2.set_ylim(0, rmax); ax.grid(color="0.9", lw=0.4)
-            ax.set_xlabel(r"$t/t^*$", labelpad=1); ax.tick_params(axis="y", colors=C_LEFT); a2.tick_params(axis="y", colors=C_RIGHT)
+            ax.set_xlim(0, t[-1]); ax.set_ylim(0.9, amax); a2.set_ylim(0, rmax); ax.grid(color="0.9", lw=0.4)
+            ax.set_xlabel(r"$t$ [ns]", labelpad=1); ax.tick_params(axis="y", colors=C_LEFT); a2.tick_params(axis="y", colors=C_RIGHT)
             ax.text(0.96, 0.95, lab, transform=ax.transAxes, va="top", ha="right", fontsize=8)
             if k == 0: ax.set_ylabel(r"$A/A_0$", color=C_LEFT)
             if k < len(have) - 1: a2.set_yticklabels([])
-            else: a2.set_ylabel(r"$\dot m\, t^*/m_0$ [$\times 10^{-3}$]", color=C_RIGHT)
+            else: a2.set_ylabel(LR, color=C_RIGHT)
         from matplotlib.lines import Line2D
         fig.legend([Line2D([], [], color=C_LEFT, lw=1.3), Line2D([], [], color=C_RIGHT, lw=1.3, ls="--")],
-                   [r"Interface area $A/A_0$", r"Vaporization rate $\dot m\, t^*/m_0$"], loc="upper center", ncol=2,
+                   [r"Interface area $A/A_0$", r"Vaporization rate $\dot m/m_0$"], loc="upper center", ncol=2,
                    frameon=False, bbox_to_anchor=(0.5, 1.0))
-        fig.tight_layout(pad=0.3, rect=(0, 0, 1, 0.9)); fig.subplots_adjust(wspace=0.12)
+        fig.tight_layout(pad=0.3, rect=(0, 0, 1, 0.9)); fig.subplots_adjust(wspace=0.14)
         st = os.path.join(outdir, "Area_vs_VapRate_Mach"); fig.savefig(st + ".png", dpi=PAPER_DPI); fig.savefig(st + ".eps"); plt.close(fig)
 
 
