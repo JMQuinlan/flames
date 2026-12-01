@@ -36,7 +36,17 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 FIG1 = os.path.join(_HERE, "cattaneo2025_fig1cd.npz")
 F1 = dict(width=6.5, label_w=0.30, gap=0.035, group_gap=0.12, title_h=0.26, legend_h=0.22, bottom=0.04,
           outline="#D62728", outline_lw=1.1, sil_res=0.02,          # silhouette raster [um]
-          bg="white", tdx=0.6, tdy=0.6)                              # time label inset [um]
+          bg="white", tdx=0.6, tdy=0.6,                              # time label inset [um]
+          overlay_rot=-45.0)          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
+
+
+def _rot(s, c, deg):
+    """Rotate the points s (n, 2) about c by deg degrees (counter-clockwise positive)."""
+    if not deg:
+        return s
+    a = np.radians(deg)
+    R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    return (s - c) @ R.T + c
 
 
 def load_fig1(case_tag):
@@ -289,6 +299,7 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats):
             if fr is not None and fr["lv"].get(lv) is not None:
                 sh = _shift(E, k, fr, lv)
                 for s in fr["lv"][lv]["segs"]:
+                    s = _rot(s, fr["lv"][lv]["c"], F1["overlay_rot"])          # about the silhouette centroid
                     ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=F1["outline"], lw=F1["outline_lw"], zorder=6)
             else:
                 ax.text(E["size_um"] / 2, 1.0, "past the end\nof the run" if fr is None else "no surface",

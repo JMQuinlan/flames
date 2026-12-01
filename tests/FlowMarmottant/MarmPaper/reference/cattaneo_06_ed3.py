@@ -43,6 +43,10 @@ ED3 = os.path.join(_HERE, "cattaneo2025_ed3.npz")
 PANELS = ("a", "b_con", "b_par", "c")
 MID = dict(color="#00B4E6", lw=0.9, dashes=(2.6, 1.6))   # dashed: the red outline shows where they coincide                          # midplane cut: cyan, apart from the red outline
 LABEL = {"a": "a", "b_con": "b (upper)", "b_par": "b (lower)", "c": "c"}
+# Extra time shift [us] of the simulated outline per panel, on top of the Fig. 1 shift: the outline drawn on the
+# frame at t is the simulation at t - shift.  a: +0.3 us puts the numerical jetting collapse (7.9 us) on the 8.2 us
+# experimental frame (to be stated in the caption).
+SIM_SHIFT = {"a": 0.3}
 
 
 def load_ed3(panel):
@@ -149,12 +153,14 @@ def ed3_figures(a, C, plotdir, figdir, names=None, plotfiles=None):
             for k, t in enumerate(E["t"]):
                 if k == 0:                                      # the 0.0 us frame: initial conditions
                     pfs.append(fs[0] if fs else None); continue
-                ts = t - toff
+                ts = t - toff - SIM_SHIFT.get(p, 0.0)
                 i = int(np.argmin(np.abs(tp - ts))) if len(tp) else -1
                 ok = i >= 0 and abs(tp[i] - ts) <= 0.5 * dtp + 1e-6
                 pfs.append(fs[i] if ok else None)
                 print("  [ed3 %s] t = %4.1f us -> t_sim %.3f us: %s" % (p, t, ts, os.path.basename(fs[i]) + " (t_sim %.3f)" % tp[i]
                                                                        if ok else "no plotfile (run ends at %.3f us)" % (tp.max() if len(tp) else 0)))
+        if SIM_SHIFT.get(p, 0.0):
+            print("  [ed3 %s] simulated outline shifted by %+.2f us" % (p, SIM_SHIFT[p]))
         todo = sorted({pf for pf in pfs if pf is not None})
         got = dict(zip(todo, _pool_map(F._side_frame, [(pf, half, azim, levels, F.F1["sil_res"], False, True) for pf in todo],
                                        max(1, a.nproc)))) if todo else {}
