@@ -41,7 +41,7 @@ from sch20_analysis import _pool_map, _apply_rc, plt
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ED3 = os.path.join(_HERE, "cattaneo2025_ed3.npz")
 PANELS = ("a", "b_con", "b_par", "c")
-MID = dict(color="#00B4E6", lw=0.9, dashes=(2.6, 1.6))   # dashed: the red outline shows where they coincide                          # midplane cut: cyan, apart from the red outline
+MID = dict(color="#00B4E6", lw=1.5, dashes=(2.6, 1.6))   # dashed: the red outline shows where they coincide                          # midplane cut: cyan, apart from the red outline
 LABEL = {"a": "a", "b_con": "b (upper)", "b_par": "b (lower)", "c": "c"}
 # Extra time shift [us] of the simulated outline per panel, on top of the Fig. 1 shift: the outline drawn on the
 # frame at t is the simulation at t - shift.  a: +0.3 us puts the numerical jetting collapse (7.9 us) on the 8.2 us
@@ -75,7 +75,7 @@ def _exp_tile(ax, E, k, S, bar):
     ax.imshow(E["img"][k], cmap="gray", vmin=0, vmax=255, extent=(0, size, 0, size), origin="upper",
               interpolation="bilinear", zorder=0)
     ys = size - (E["sub_row"] + 0.5) / ppu                     # the paper's dashed substrate line
-    ax.plot([0, size], [ys, ys], color="white", lw=0.8, dashes=(3.0, 2.0), zorder=5)
+    ax.plot([0, size], [ys, ys], color="white", lw=1.3, dashes=(3.0, 2.0), zorder=5)
     ax.text(F.F1["tdx"], size - F.F1["tdy"], "%.1f µs" % E["t"][k], color="white", ha="left", va="top",
             fontsize=S["label_size"], zorder=8)
     if bar:
@@ -120,7 +120,7 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats, azim):
     from matplotlib.lines import Line2D
     h = [Line2D([], [], color=F.F1["outline"], lw=F.F1["outline_lw"], label=r"Num. $\eta$ = %g Outline" % lv),
          Line2D([], [], color=MID["color"], lw=MID["lw"], dashes=MID["dashes"], label=r"Num. $\eta$ = %g Midplane" % lv),
-         Line2D([], [], color="0.35", lw=0.8, dashes=(3.0, 2.0), label="Substrate (Exp.)")]
+         Line2D([], [], color="0.35", lw=1.3, dashes=(3.0, 2.0), label="Substrate (Exp.)")]
     fig.legend(handles=h, loc="center", bbox_to_anchor=(0.5 + 0.5 * x0 / W, 1 - (F.F1["title_h"] + F.F1["legend_h"] / 2) / H),
                ncol=3, frameon=False, fontsize=S["legend_size"], **cc.LEG)
     fig.text(0.5 + 0.5 * x0 / W, 1 - 0.04 / H, title, ha="center", va="top", fontsize=S["title_size"])

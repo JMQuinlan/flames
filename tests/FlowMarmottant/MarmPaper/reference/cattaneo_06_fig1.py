@@ -35,7 +35,7 @@ from sch20_analysis import _yt, _pool_map, _apply_rc, plt
 _HERE = os.path.dirname(os.path.abspath(__file__))
 FIG1 = os.path.join(_HERE, "cattaneo2025_fig1cd.npz")
 F1 = dict(width=6.5, label_w=0.30, gap=0.035, group_gap=0.12, title_h=0.26, legend_h=0.22, bottom=0.04,
-          outline="#D62728", outline_lw=1.1, sil_res=0.02,          # silhouette raster [um]
+          outline="#D62728", outline_lw=1.8, sil_res=0.02,          # silhouette raster [um]
           bg="white", tdx=0.6, tdy=0.6,                              # time label inset [um]
           overlay_rot=-45.0)          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
 
@@ -213,7 +213,7 @@ def _num_tile(ax, E, k, fr, lv, color, S, bar):
         zw = -fr["wall"] * 1e6 + sh[1]                          # substrate (flipped: below the bubble)
         if zw > 0:
             ax.axhspan(0, zw, color=G.GIF["wall_color"], lw=0, zorder=1)
-            ax.axhline(zw, color=G.GIF["wall_edge"], lw=1.0, zorder=2)
+            ax.axhline(zw, color=G.GIF["wall_edge"], lw=1.4, zorder=2)
         o = np.argsort(d["depth"])                              # painter: far first
         base = np.array(to_rgb(color))
         fc = np.clip(base[None, :] * (0.30 + 0.70 * d["lam"][o])[:, None] + 0.35 * d["spec"][o][:, None], 0, 1)

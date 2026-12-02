@@ -22,6 +22,8 @@ yt.funcs.mylog.setLevel(40)
 
 # Output directory
 amrex_output_dir = r'../../../bin/tests/FlowMiscPlots/output_AMReX_Example'
+import sys
+if len(sys.argv) > 1: amrex_output_dir = sys.argv[1]   # optional: output folder on the command line
 case_name = 'Eta_Field_Mesh'
 
 # Plot 1: Full view bounds
@@ -455,3 +457,49 @@ print("  - ALL individual cell lines shown in black (Cartesian grid)")
 print("  - Red dashed box in full view indicates zoom region")
 print("  - Zoomed view clearly shows AMR mesh refinement with all cell boundaries")
 print("  - Colorbars on individual plots match the height of the plot axes")
+
+
+# ============================================================================
+# PAPER FIGURE (2026-12-01): drawn at its printed size -- one journal column (JASA reprint \columnwidth = 246 pt =
+# 3.40 in; 3.125 in with the paper's geometry margin=1in), 8 pt text, no titles (panel names as small in-axes tags), shared colorbar below.  Placed with
+# \includegraphics[width=\linewidth] it prints 1:1, so the text matches the paper.
+# ============================================================================
+PAPER_W = 3.125         # in (main.tex geometry margin=1in: \columnwidth = 225.9 pt)
+PAPER_FONT = 8.0        # pt
+with plt.rc_context({"font.size": PAPER_FONT, "axes.labelsize": PAPER_FONT, "xtick.labelsize": PAPER_FONT - 1,
+                     "ytick.labelsize": PAPER_FONT - 1, "legend.fontsize": PAPER_FONT - 1, "axes.linewidth": 0.6,
+                     "xtick.major.width": 0.6, "ytick.major.width": 0.6, "font.family": "serif",
+                     "mathtext.fontset": "dejavuserif"}):
+    figp = plt.figure(figsize=(PAPER_W, 2.05))
+    axa = figp.add_axes([0.15, 0.36, 0.35, 0.62])
+    axb = figp.add_axes([0.635, 0.36, 0.35, 0.62])
+    um = 1.0e3   # m -> mm for compact tick labels
+    axa.imshow(eta_full, extent=[x_min_full * um, x_max_full * um, y_min_full * um, y_max_full * um], origin='lower',
+               cmap=cmap, vmin=0.0, vmax=1.0, interpolation='nearest')
+    if mesh_lines_full:
+        axa.add_collection(LineCollection([[(p[0] * um, p[1] * um) for p in L] for L in mesh_lines_full],
+                                          colors='black', linewidths=0.15, alpha=mesh_alpha_full))
+    axa.add_patch(patches.Rectangle((x_min_zoom * um, y_min_zoom * um), (x_max_zoom - x_min_zoom) * um,
+                                    (y_max_zoom - y_min_zoom) * um, linewidth=1.0, edgecolor='red',
+                                    facecolor='none', linestyle='--'))
+    imb = axb.imshow(eta_zoom, extent=[x_min_zoom * um, x_max_zoom * um, y_min_zoom * um, y_max_zoom * um],
+                     origin='lower', cmap=cmap, vmin=0.0, vmax=1.0, interpolation='nearest')
+    if mesh_lines_zoom:
+        axb.add_collection(LineCollection([[(p[0] * um, p[1] * um) for p in L] for L in mesh_lines_zoom],
+                                          colors='black', linewidths=0.12, alpha=mesh_alpha_zoom))
+    for ax, (x0, x1, y0, y1), tag in ((axa, (x_min_full, x_max_full, y_min_full, y_max_full), "(a) full"),
+                                      (axb, (x_min_zoom, x_max_zoom, y_min_zoom, y_max_zoom), "(b) zoom")):
+        ax.set_xlim(x0 * um, x1 * um); ax.set_ylim(y0 * um, y1 * um); ax.set_aspect('equal')
+        ax.set_xlabel(r'$x$ (mm)'); ax.set_ylabel(r'$y$ (mm)', labelpad=1)
+        ax.tick_params(length=2.5, pad=1.5)
+        ax.text(0.03, 0.97, tag, transform=ax.transAxes, ha='left', va='top', fontsize=PAPER_FONT - 1,
+                bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=0.85))
+    axa.locator_params(nbins=5); axb.locator_params(nbins=4)
+    cax = figp.add_axes([0.25, 0.135, 0.55, 0.033])
+    cb = figp.colorbar(imb, cax=cax, orientation='horizontal')
+    cb.set_label(r'$\eta$', labelpad=1); cb.ax.tick_params(length=2, pad=1, labelsize=PAPER_FONT - 1)
+    out = f'./Images/{case_name}_combined_paper'
+    for fmt in ('png', 'eps', 'pdf'):
+        figp.savefig(out + '.' + fmt, dpi=600)
+    print(f"\nSaved: {out}.png/.eps/.pdf  ({PAPER_W} in wide, {PAPER_FONT} pt text, no titles)")
+    plt.close(figp)

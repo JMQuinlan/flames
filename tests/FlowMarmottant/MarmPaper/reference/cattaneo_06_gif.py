@@ -13,6 +13,10 @@ Outputs (<figdir>/<stem>...):
                   coloured by p - p_inf (gas left open, eta = 0.5 contour in black), so the inside of the
                   cavity (jet, re-entrant shapes) is visible.  Cut face +-3 R0 (--gif-cut-half).
   _bubble3d_cutshell.gif (--gif-3d) the same cut-open shell with no field: only the eta = 0.5 contour on the cut.
+  _bubble_pcut.gif (kind pcut, 06Exp default instead of 3dcut) the 2-D version of the cut: the same slice through
+                  the bubble centre coloured by p - p_inf, eta contour, flipped up-down when the run has a substrate
+                  (06Exp) so the substrate is at the BOTTOM as in the 3-D side view; substrate shaded with its edge.
+                  Much faster to render than 3dcut and the pressure is not hidden behind the shell.
   _bubble3d_side.gif (--gif-3d, full only) level side view, substrate at the bottom (06Exp).
   Every GIF is also written for the eta = 0.35 level (gas side of the diffuse band): <name>_eta035.gif, blue
   isosurface / blue contour, "eta = 0.35" next to the time stamp (GIF iso_levels).
@@ -352,6 +356,10 @@ def _fmt_kpa(x, _pos=None):
 def _draw_field(ax, fr, half, ctx):
     S = ctx["S"]
     u, v, P, E = _field_grid(fr, half)
+    wall = fr.get("wall")
+    flip = bool(ctx.get("flip")) and wall is not None and np.isfinite(wall)
+    if flip:                                   # z -> -z: substrate (z_hi, above the centroid) drawn at the bottom
+        v, P, E = -v[::-1], P[:, ::-1], E[:, ::-1]
     um = 1e6
     cmap = matplotlib.colormaps[ctx["cmap"]].copy()
     cmap.set_bad(GIF["bad"])
@@ -368,6 +376,10 @@ def _draw_field(ax, fr, half, ctx):
             import matplotlib.patheffects as pe
             cs.set(path_effects=[pe.Stroke(linewidth=GIF["iface_lw"] + 1.4, foreground="white"), pe.Normal()])
     h = half * um
+    if flip and -wall * um > -h:              # substrate: beyond the domain face (NaN cells), shaded + edge line
+        zw = -wall * um
+        ax.axhspan(-h, zw, color=GIF["wall_color"], lw=0, zorder=3)
+        ax.axhline(zw, color=GIF["wall_edge"], lw=1.4, zorder=4)
     ax.set_xlim(-h, h); ax.set_ylim(-h, h); ax.set_aspect("equal")
     ax.set_facecolor(GIF["bad"])
     iu, iv, _ = _PLANES[ctx["plane"]]
@@ -375,10 +387,17 @@ def _draw_field(ax, fr, half, ctx):
         lu, lv = r"$x$", r"$z$"
     elif ctx["geom"] == "full":
         lu, lv = (r"$%s - %s_\mathrm{c}$" % (_AX[i], _AX[i]) for i in (iu, iv))
+        if flip:
+            lv = r"$%s_\mathrm{c} - %s$" % (_AX[iv], _AX[iv])
     else:
         lu, lv = (r"$%s$" % _AX[i] for i in (iu, iv))
     ax.set_xlabel(lu + "  [µm]"); ax.set_ylabel(lv + "  [µm]")
-    ax.set_title(r"$t$ = %.2f µs" % (fr["t"] * um + ctx["toff_sim"]) + ctx.get("iso_note", ""), fontsize=S["label_size"], pad=4)
+    stamp = r"$t$ = %.2f µs" % (fr["t"] * um + ctx["toff_sim"]) + ctx.get("iso_note", "")
+    if flip:      # pcut: time inside the panel, so the paper can crop the single title line above it cleanly
+        ax.text(0.03, 0.97, stamp, transform=ax.transAxes, ha="left", va="top", fontsize=S["label_size"], zorder=6,
+                bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none"))
+    else:
+        ax.set_title(stamp, fontsize=S["label_size"], pad=4)
     return im
 
 
@@ -419,12 +438,12 @@ def _render(args):
     kind, fr, ctx, png = args
     S = ctx["S"]
     _apply_rc(S)
-    if kind == "bubble":
+    if kind in ("bubble", "pcut"):
         W, H = GIF["size_bubble"]
         fig = plt.figure(figsize=(W, H))
         ax = fig.add_axes([0.80 / W, 0.55 / H, 2.85 / W, 2.85 / H])
         cax = fig.add_axes([3.75 / W, 0.55 / H, 0.12 / W, 2.85 / H])
-        im = _draw_field(ax, fr, ctx["half"], ctx)
+        im = _draw_field(ax, fr, ctx["half"], dict(ctx, flip=(kind == "pcut")))
         _colorbar(fig, cax, im, ctx)
         fig.text(0.5, 1.0 - 0.12 / H, ctx["title_short"], ha="center", va="top", fontsize=S["label_size"])
     elif kind == "pair":
@@ -804,7 +823,8 @@ def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None):
 
     root = os.path.join(figdir, a.stem + "_gif_frames")
     outs = []
-    todo = (("bubble", "_bubble"), ("pair", "_bubble_R")) + ((("3d", "_bubble3d"), ("3dcut", "_bubble3d_cut"), ("3dcutshell", "_bubble3d_cutshell")) if want3d else ()) \
+    todo = (("bubble", "_bubble"), ("pair", "_bubble_R"), ("pcut", "_bubble_pcut")) \
+        + ((("3d", "_bubble3d"), ("3dcut", "_bubble3d_cut"), ("3dcutshell", "_bubble3d_cutshell")) if want3d else ()) \
         + ((("3dside", "_bubble3d_side"),) if (want3d and geom == "full") else ())
     if getattr(a, "gif_kinds", None):
         keep = set(a.gif_kinds.split(","))
@@ -850,8 +870,8 @@ def add_args(ap):
     g.add_argument("--gif-tmax", type=float, default=None, metavar="T",
                    help="last frame time [us] on the --gif-time axis (default: every plotfile)")
     g.add_argument("--gif-kinds", default=None, metavar="LIST",
-                   help="comma list of GIFs to write from bubble,pair,3d,3dcut,3dcutshell,3dside (default: all enabled; "
-                        "3dside = level side view, substrate at the bottom, full 3-D runs only)")
+                   help="comma list of GIFs to write from bubble,pair,pcut,3d,3dcut,3dcutshell,3dside (default: all enabled; "
+                        "pcut = 2-D pressure cut, substrate at the bottom; 3dside = level side view, substrate at the bottom, full 3-D runs only)")
     g.add_argument("--gif-dpi", type=int, default=GIF["dpi"], help="frame dpi (default %d)" % GIF["dpi"])
     g.add_argument("--gif-thermo-v0", default=None, metavar="V0|THERMO",
                    help="gas volume at t = 0 for the thermo.dat radius (number, or a reference thermo.dat whose "

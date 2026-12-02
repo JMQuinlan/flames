@@ -175,7 +175,7 @@ def add_args(ap):
     # 06Exp defaults: paper time to 12 us, the three 3-D GIFs, no thermo figure
     # sim_shift: the full-sphere 06Exp simulation runs a near-constant ~0.25 us behind the experiment (one
     # transducer; the response delay is not in the model), so its time is moved left by 0.25 us (--sim-shift 0)
-    ap.set_defaults(gif=True, gif_3d=True, gif_tmax=T_PAPER_END, gif_kinds="3d,3dcut,3dcutshell,3dside", no_thermo_fig=True,
+    ap.set_defaults(gif=True, gif_3d=True, gif_tmax=T_PAPER_END, gif_kinds="3d,pcut,3dcutshell,3dside", no_thermo_fig=True,
                     sim_shift=-0.25)
     g.add_argument("--no-gif", dest="gif", action="store_false", help="skip the GIFs")
     g.add_argument("--thermo-fig", dest="no_thermo_fig", action="store_false",
