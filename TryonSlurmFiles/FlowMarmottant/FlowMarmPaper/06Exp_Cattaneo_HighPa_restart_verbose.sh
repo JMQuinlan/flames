@@ -12,7 +12,7 @@
 module purge
 module load gnu9 mpich
 
-## DIAGNOSTIC restart of 06Exp_Cattaneo_HighPa from 27082cell (t_sim ~9.05 us) with verbose logging.
+## DIAGNOSTIC restart of 06Exp_Cattaneo_HighPa from 27233cell (latest plotfile of the first restart) with verbose logging.
 ## Both the original run (STEP 27195) and the first restart (STEP 27351) stopped near t_sim ~9.09 us with no message.
 ## "STEP n starts" covers the whole coarse step (regrid + 31 level advances), so the extra output says where it sits:
 ##   amr.v=1                     -> "[Level L step s] ADVANCE with dt" / "Advanced N cells" for every level step
@@ -23,14 +23,14 @@ module load gnu9 mpich
 ##                                  (watch N climbing toward the caps 8192 / 10000 / 1000)
 ##
 ## Writes to a SEPARATE folder (output_06Exp_Cattaneo_HighPa_diag) -- the main output folder and _pre27082 are untouched.
-## Reads the restart from _pre27082 (where the first restart script moved the original data).
+## Reads 27233cell from the main output folder (read only; Alamo writes only to DIAG).
 ##
 ## If it stalls again:  scancel --signal=INT <jobid>
 ##   AMReX catches SIGINT and every rank writes Backtrace.<rank> into BT (below), showing where it is stuck:
 ##   grep -h -m3 "Hydro2\|Integrator\|VisMF\|MPI" $BT/Backtrace.* | sort | uniq -c | sort -rn | head -20
 
 BASE=/mmfs1/home/ttryon/flames/bin/tests/FlowMarmottant/MarmPaper/output_06Exp_Cattaneo_HighPa
-RST=${BASE}_pre27082/27082cell
+RST=${BASE}/27233cell                 # written by the first restart run (main output folder)
 DIAG=${BASE}_diag
 BT=${BASE}_diag_backtrace
 
