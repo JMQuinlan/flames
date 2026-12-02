@@ -42,7 +42,7 @@ cd "$BT" || exit 1                       # Backtrace.<rank> files land in the wo
 
 echo "restart from $RST -> $DIAG  (backtraces -> $BT)"
 
-srun --mpi=pmi2 /home/ttryon/flames/bin/hydro2-3d-g++ /home/ttryon/flames/tests/FlowMarmottant/MarmPaper/input_06Exp_Cattaneo_HighPa \
+srun --mpi=pmi2 --kill-on-bad-exit=1 /home/ttryon/flames/bin/hydro2-3d-g++ /home/ttryon/flames/tests/FlowMarmottant/MarmPaper/input_06Exp_Cattaneo_HighPa \
      restart=$RST \
      plot_file=$DIAG \
      amr.v=1 \

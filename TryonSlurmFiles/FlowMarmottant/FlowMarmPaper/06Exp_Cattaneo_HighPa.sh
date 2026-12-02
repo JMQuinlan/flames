@@ -19,4 +19,4 @@ module load gnu9 mpich
 ## Needs hydro2 built from the commit with visc.relax_cell_local / thermal.dt_limit (Hydro2.cpp, 2026-11-14/15).
 cd /home/ttryon/flames
 
-srun --mpi=pmi2 /home/ttryon/flames/bin/hydro2-3d-g++ /home/ttryon/flames/tests/FlowMarmottant/MarmPaper/input_06Exp_Cattaneo_HighPa
+srun --mpi=pmi2 --kill-on-bad-exit=1 /home/ttryon/flames/bin/hydro2-3d-g++ /home/ttryon/flames/tests/FlowMarmottant/MarmPaper/input_06Exp_Cattaneo_HighPa

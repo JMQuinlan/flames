@@ -2,6 +2,8 @@
 // Base
 #include "Hydro2.H"
 #include <memory>
+#include <iomanip>
+#include <sstream>
 #include <fstream>
 // Parsing and Input Handeling
 #include "AMReX_MultiFab.H"
@@ -1370,6 +1372,8 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         //    reinit handed its gam pi/(gam - 1) offset energy to the gas (centre heating).
         pp_query_default("limiter.radial_base", value.lim_radial_base, 0);   // TEMP: 1 = base limiter on RADIAL slab transverse faces
         pp_query_default("diag.gasmass", value.diag_gasmass, 0);        // TEMP gas-mass ledger (see Hydro2.H)
+        pp_query_default("diag.step", value.diag_step, 0);              // 1 = one STEPDIAG line per coarse step (wall time, max sub-cycle N, cells per level)
+        pp_query_default("diag.step_bigN", value.diag_step_bigN, 0);    // > 0: print at once (mid-step) any sub-cycle with N >= this
         pp_query_default("diag.gasmass_dt", value.diag_gasmass_dt, 1.0e-8);
         pp_query_default("diag.trace_x", value.diag_trace_x, -1.0);      // TEMP: print cell state at each ledger point
         pp_query_default("jump.face_force", value.jump_face_force, 0);   // TEMP: 1 = jump forces J grad(eta) from face differences (balanced-force)
@@ -2749,6 +2753,8 @@ void Hydro2::Mix(int lev)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 void Hydro2::TimeStepBegin(Set::Scalar, int /*iter*/)
 {
+    if (diag_step) { stepdiag = StepDiag(); stepdiag.t0 = amrex::second(); }
+
     // [2026-09-25] solid.wall_flux AUTO selection (see Parse), decided once,
     // before the first step, from the finest level measured at initialization.
     if (embedded.apply && embedded.wall_flux_auto && !wall_flux_decided)
@@ -2788,6 +2794,40 @@ void Hydro2::TimeStepComplete(Set::Scalar time, int lev)
     if (dynamictimestep.on)
     {
         Integrator::DynamicTimestep_Update();
+    }
+    if (diag_step && amrex::ParallelDescriptor::IOProcessor())
+    {
+        // Wall times are rank 0's; every operator ends in collectives, so they track the slowest rank.
+        const StepDiag &d = stepdiag;
+        const double wall = amrex::second() - d.t0;
+        const double sub = d.sub[0] + d.sub[1] + d.sub[2];
+        std::ostringstream ss;
+        ss << std::setprecision(4) << "STEPDIAG step " << lev + 1 << " t_start=" << time << " wall=" << wall << "s"
+           << " adv=" << d.adv - sub << "s sub(bulk/shell/cond)=" << d.sub[0] << "/" << d.sub[1] << "/" << d.sub[2] << "s"
+           << " rest=" << wall - d.adv << "s nadv=" << d.nadv;
+        const char *nm[3] = {"bulk", "shell", "cond"};
+        for (int k = 0; k < 3; ++k)
+            if (d.Nmax[k] > 0)
+                ss << " | " << nm[k] << " Nmax=" << d.Nmax[k] << (d.clamped[k] ? "(CLAMPED)" : "") << "@L" << d.Nlev[k]
+                   << " Nsum=" << d.Nsum[k] << " coef=" << d.coef[k];
+        ss << " | cells/boxes";
+        for (int l = 0; l <= finest_level; ++l) ss << " L" << l << "=" << grids[l].numPts() << "/" << grids[l].size();
+        std::cout << ss.str() << std::endl;
+    }
+}
+
+void Hydro2::StepDiagNote(int op, long long N, int lev, double coef, bool clamped)
+{
+    if (!diag_step) return;
+    StepDiag &d = stepdiag;
+    d.Nsum[op] += N;
+    if (clamped) d.clamped[op] = 1;
+    if (N > d.Nmax[op]) { d.Nmax[op] = N; d.Nlev[op] = lev; d.coef[op] = coef; }
+    if (diag_step_bigN > 0 && N >= diag_step_bigN && amrex::ParallelDescriptor::IOProcessor())
+    {
+        const char *nm[3] = {"SubcycleBulkViscous", "SubcycleShellViscous", "SubcycleConduction"};
+        std::cout << "STEPDIAG big sub-cycle: " << nm[op] << " lev=" << lev << " N=" << N << (clamped ? " (CLAMPED)" : "")
+                  << " coef=" << coef << " wall since step start=" << amrex::second() - d.t0 << "s" << std::endl;
     }
 }
 
@@ -6153,6 +6193,8 @@ Hydro2::RHS(int lev,
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 {
+    StepDiagTimer _sd_adv(stepdiag.adv);
+    stepdiag.nadv++;
     const Set::Scalar *DX = geom[lev].CellSize();
     amrex::Box domain = geom[lev].Domain();
 
@@ -9957,6 +9999,7 @@ void Hydro2::DiffuseSpecies(int lev, Set::Scalar time, Set::Scalar dt)
 void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
 {
     BL_PROFILE("Integrator::Hydro2::SubcycleBulkViscous");
+    StepDiagTimer _sd_sub(stepdiag.sub[0]);
     if (!visc_subcycle) return;
     if (mu0 == 0.0 && mu1 == 0.0 && mu0_b == 0.0 && mu1_b == 0.0) return;
     if (!(dt > 0.0)) return;
@@ -10022,6 +10065,7 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
         Nll = visc_subcycle_max;
     }
     const int N = (int)Nll;
+    StepDiagNote(0, N, lev, nuL, N == visc_subcycle_max && dt > dtau_max * visc_subcycle_max);
     const Set::Scalar dtau = dt / (Set::Scalar)N;
     if (visc_subcycle_verbose)
         Util::Message(INFO, "SubcycleBulkViscous lev=", lev, " N=", N, " dtau=", dtau,
@@ -10207,6 +10251,7 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
 void Hydro2::SubcycleConduction(int lev, Set::Scalar time, Set::Scalar dt)
 {
     BL_PROFILE("Integrator::Hydro2::SubcycleConduction");
+    StepDiagTimer _sd_sub(stepdiag.sub[2]);
     if (!thermal_subcycle || thermal_conduction != 2) return;
     if (!(dt > 0.0)) return;
     if (thermal_k0 == 0.0 && thermal_k1 == 0.0) return;
@@ -10301,6 +10346,7 @@ void Hydro2::SubcycleConduction(int lev, Set::Scalar time, Set::Scalar dt)
         Nll = thermal_subcycle_max;
     }
     const int N = (int)Nll;
+    StepDiagNote(2, N, lev, cmax, N == thermal_subcycle_max && dt > dtau_max * thermal_subcycle_max);
     const Set::Scalar dtau = dt / (Set::Scalar)N;
     if (thermal_subcycle_verbose)
         Util::Message(INFO, "SubcycleConduction lev=", lev, " N=", N, " dtau=", dtau, " (dt=", dt, ", dtau_max=", dtau_max, ")");
@@ -10904,6 +10950,7 @@ void Hydro2::ShellBandUniform(int lev)
 void Hydro2::SubcycleShellViscous(int lev, Set::Scalar time, Set::Scalar dt)
 {
     BL_PROFILE("Integrator::Hydro2::SubcycleShellViscous");
+    StepDiagTimer _sd_sub(stepdiag.sub[1]);
     if (!shell_visc_subcycle) return;
     if (shell_kappa_s == 0.0 && shell_mu_s == 0.0) return;
     if (!apply_surface_tension) return;
@@ -11027,6 +11074,7 @@ void Hydro2::SubcycleShellViscous(int lev, Set::Scalar time, Set::Scalar dt)
         Nll = (long long)shell_visc_subcycle_max;
     }
     const int N = (int)Nll;
+    StepDiagNote(1, N, lev, nus_max, N == shell_visc_subcycle_max && dt > dt_sub * shell_visc_subcycle_max);
     const Set::Scalar dtau = dt / (Set::Scalar)N;
 
     if (shell_visc_verbose && amrex::ParallelDescriptor::IOProcessor())

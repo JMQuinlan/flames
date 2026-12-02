@@ -10,6 +10,7 @@
 #include "Integrator/Hydro2_Chem.H"
 #include "Integrator/Hydro2_Energetic.H"
 #include "IO/ParmParse.H"
+#include <AMReX_Utility.H>
 
 // Boundry Conditions
 #include "BC/BC.H"
@@ -900,6 +901,26 @@ protected:
     // TEMP diagnostic (2026-11-13): gas-mass ledger.  diag.gasmass = 1 plain volume sum, 2 = x^2-weighted
     // (RADIAL slab: spherical mass).  Each change between ledger points is booked to that code segment.
     int diag_gasmass = 0;
+    // diag.step (2026-12-01): one STEPDIAG line per coarse step -- wall time split (Advance / sub-cycles / rest =
+    // regrid + FillPatch + average_down + thermo), the largest sub-cycle count N of each operator and its level, and the
+    // cell / box count per level.  Written to diagnose silent stalls (06Exp HighPa, t_sim ~9.09 us, twice).
+    // diag.step_bigN: also print a line at once (inside the step) whenever a sub-cycle needs N >= this (0 = off).
+    int diag_step = 0;
+    int diag_step_bigN = 0;
+    struct StepDiag
+    {
+        double t0 = 0.0, adv = 0.0, sub[3] = {0.0, 0.0, 0.0};   // [0] bulk viscosity, [1] shell viscosity, [2] conduction
+        long long Nmax[3] = {0, 0, 0}, Nsum[3] = {0, 0, 0};
+        int Nlev[3] = {-1, -1, -1}, nadv = 0, clamped[3] = {0, 0, 0};
+        double coef[3] = {0.0, 0.0, 0.0};
+    } stepdiag;
+    struct StepDiagTimer   // adds the wall time of a scope to an accumulator (handles early returns)
+    {
+        double &acc; double t0;
+        StepDiagTimer(double &a) : acc(a), t0(amrex::second()) {}
+        ~StepDiagTimer() { acc += amrex::second() - t0; }
+    };
+    void StepDiagNote(int op, long long N, int lev, double coef, bool clamped);
     int lim_radial_base = 0;   // TEMP test flag (limiter.radial_base)
     Set::Scalar diag_gasmass_dt = 1.0e-8;
     Set::Scalar diag_trace_x = -1.0, diag_trace_t0 = 0.0, diag_trace_t1 = -1.0;   // TEMP cell trace (diag.trace_*)

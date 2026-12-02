@@ -45,7 +45,7 @@ RST=$PRE/${NUM}cell
 
 cd /home/ttryon/flames
 
-srun --mpi=pmi2 /home/ttryon/flames/bin/hydro2-3d-g++ /home/ttryon/flames/tests/FlowMarmottant/MarmPaper/input_06Exp_Cattaneo_HighPa \
+srun --mpi=pmi2 --kill-on-bad-exit=1 /home/ttryon/flames/bin/hydro2-3d-g++ /home/ttryon/flames/tests/FlowMarmottant/MarmPaper/input_06Exp_Cattaneo_HighPa \
      restart=$RST &
 PID=$!
 

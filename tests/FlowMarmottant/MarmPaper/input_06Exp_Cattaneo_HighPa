@@ -241,6 +241,8 @@ thermal.subcycle           = 1       # 2026-11-26: conduction as its own sub-cyc
                                      #   out of the global dt; INCLINE 06Exp sat 40x below the acoustic dt on level 4
 thermal.exchange           = 1       #   near-isothermal, Pe = w R^2/D ~ 2-16; adiabatic gas is too stiff)
 relax_diag                 = 0
+diag.step                  = 1       # 2026-12-01: one STEPDIAG line per coarse step (wall time split, max sub-cycle N per operator, cells/boxes per level)
+diag.step_bigN             = 1000    #   plus an immediate mid-step line for any sub-cycle with N >= 1000 (caps: bulk 1000, shell 8192, cond 10000)
 apply_weight          = 0
 apply_vaporization    = 0
 grav                  = 0.0
