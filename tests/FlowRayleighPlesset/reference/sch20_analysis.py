@@ -888,9 +888,16 @@ class Sch20Analysis:
         # Okabe-Ito (colour-blind safe; yellow swapped for grey on white), solid l <= 4, dashed above: each degree
         # differs by colour AND dash; the colour follows l, not its rank, so octant / full runs match
         oi = ["#000000", "#E69F00", "#56B4E9", "#009E73", "#CC79A7", "#0072B2", "#D55E00", "#999999"]
+        # [2026-12-02] colour alone fails in a black-and-white print (l = 2..8 print at grey 0.43-0.68) and two pairs
+        # are too close under colour-vision deficiency (l = 5/8, 4/8): every degree also gets its own marker, spaced
+        # along the curve and staggered between degrees, and l = 8 is dotted instead of dashed
+        mk = ["o", "s", "^", "v", "D", "P", "X", "*"]
+        ls = {8: ":"}
         for l in allowed:
-            ax.semilogy(x, np.where(a[:, l] > 0, a[:, l], np.nan), "-" if l <= 4 else "--", lw=1.4,
-                        color=oi[(l - 1) % len(oi)], label=r"$\ell = %d$" % l)
+            k = (l - 1) % len(oi)
+            ax.semilogy(x, np.where(a[:, l] > 0, a[:, l], np.nan), ls.get(l, "-" if l <= 4 else "--"), lw=1.4,
+                        color=oi[k], label=r"$\ell = %d$" % l, marker=mk[k], ms=3.6, mew=0.8,
+                        mfc="white" if l > 4 else oi[k], mec=oi[k], markevery=(0.012 * k, 0.1))
         for i in mins:
             ax.axvline(x[i], color="0.6", lw=0.7, ls="--", zorder=0)
         ax.set_xlabel(xl); ax.set_ylabel(r"Mode amplitude, $a_\ell$")

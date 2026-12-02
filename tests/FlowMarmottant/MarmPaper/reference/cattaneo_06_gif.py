@@ -57,7 +57,7 @@ _PLANES = {"xz": (0, 2, 1), "xy": (0, 1, 2), "yz": (1, 2, 0)}     # (horizontal,
 _AX = "xyz"
 
 # GIF look on top of cattaneo_06_common.FIG (fonts, colours, legend size).
-GIF = dict(cmap="RdBu_r", bad="0.72", iface_color="k", iface_lw=1.3,
+GIF = dict(cmap="RdBu_r", bad="0.72", iface_color="k", iface_lw=2.0, p_contour_lw=0.5,
            size_bubble=(4.3, 3.9), size_pair=(9.8, 4.0), size_3d=(4.0, 4.0), size_3dcut=(4.9, 4.2), dpi=150,
            font=12.0,            # every GIF text (titles, time stamp, axes, ticks, legend, colour bar); FIG is 9 pt
            crop_pad=10,          # px kept around the union of all frames' content (one crop for every frame)
@@ -368,6 +368,13 @@ def _draw_field(ax, fr, half, ctx):
     im = ax.imshow(np.ma.masked_invalid(D).T, origin="lower", cmap=cmap, norm=ctx["norm"],
                    extent=(u[0] * um - du / 2, u[-1] * um + du / 2, v[0] * um - dv / 2, v[-1] * um + dv / 2),
                    interpolation="bilinear" if fr["kind"] == "radial" else "nearest", rasterized=True)
+    # sign of p - p_inf without colour (B&W print, the two ends of RdBu_r print at the same grey): thin contours at the
+    # colour-bar ticks, solid where p > p_inf, dashed where p < p_inf (the colour bar carries the same marks)
+    pl = [x for x in _cbar_ticks(ctx["vmax"], ctx["lin"]) if x != 0 and abs(x) < ctx["vmax"] * (1 - 1e-9)]
+    if pl and np.isfinite(D).any():
+        Dm = np.ma.masked_invalid(D)
+        ax.contour(u * um, v * um, Dm.T, levels=sorted(pl), colors="0.12", linewidths=GIF["p_contour_lw"],
+                   linestyles=["--" if x < 0 else "-" for x in sorted(pl)], zorder=2)
     Ef = np.where(np.isfinite(E), E, 1.0)
     lv = ctx["iso"]
     if np.nanmin(E) < lv < np.nanmax(E):
@@ -401,13 +408,16 @@ def _draw_field(ax, fr, half, ctx):
     return im
 
 
-def _colorbar(fig, cax, im, ctx):
+def _colorbar(fig, cax, im, ctx, marks=True):
     cb = fig.colorbar(im, cax=cax, ticks=_cbar_ticks(ctx["vmax"], ctx["lin"]))
     cb.ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(_fmt_kpa))
     cb.ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
     cb.ax.tick_params(labelsize=ctx["S"]["tick_size"], direction="out", right=True, left=False)
     cb.set_label(r"$p - p_\infty$  [kPa]", fontsize=ctx["S"]["label_size"])
     cb.outline.set_linewidth(ctx["S"]["axes_width"])
+    pl = [x for x in _cbar_ticks(ctx["vmax"], ctx["lin"]) if x != 0 and abs(x) < ctx["vmax"] * (1 - 1e-9)]
+    for x in (pl if marks else []):            # the contour styles on the colour bar: solid > 0, dashed < 0
+        cb.ax.axhline(x, color="0.12", lw=GIF["p_contour_lw"] + 0.3, ls="--" if x < 0 else "-")
     return cb
 
 
@@ -472,7 +482,7 @@ def _render(args):
         ax = fig.add_axes([0.0, 0.0, 3.95 / W, 0.86], projection="3d")
         cax = fig.add_axes([4.05 / W, 0.55 / H, 0.12 / W, 2.75 / H])
         im = _draw_3d_cut(ax, fr, ctx)
-        _colorbar(fig, cax, im, ctx)
+        _colorbar(fig, cax, im, ctx, marks=False)          # the 3-D cut face has no sign contours
         fig.text(0.5, 1.0 - 0.12 / H, ctx["title_short"], ha="center", va="top", fontsize=S["label_size"])
         fig.text(0.5, 1.0 - 0.42 / H, r"$t$ = %.2f µs" % (fr["t"] * 1e6 + ctx["toff_sim"]) + ctx.get("iso_note", ""), ha="center", va="top",
                  fontsize=S["label_size"])
@@ -591,7 +601,7 @@ def _crop_frames(fdir, dpi, pad):
     x0, y0 = max(0, box[0] - pad), max(0, box[1] - pad)
     x1, y1 = min(W, box[2] + pad), min(H, box[3] + pad)
     for p in pngs:
-        Image.open(p).crop((x0, y0, x1, y1)).save(p)
+        Image.open(p).crop((x0, y0, x1, y1)).save(p, dpi=(dpi, dpi))   # keep the dpi tag: LaTeX sizes (and trims) the PNG by it
         e = os.path.splitext(p)[0] + ".eps"
         if not os.path.isfile(e):
             continue

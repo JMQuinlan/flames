@@ -35,10 +35,17 @@ from sch20_analysis import _yt, _pool_map, _apply_rc, plt
 _HERE = os.path.dirname(os.path.abspath(__file__))
 FIG1 = os.path.join(_HERE, "cattaneo2025_fig1cd.npz")
 F1 = dict(width=6.5, label_w=0.30, gap=0.035, group_gap=0.12, title_h=0.26, legend_h=0.22, bottom=0.04,
-          outline="#D62728", outline_lw=1.8, sil_res=0.02,          # silhouette raster [um]
+          outline="#D62728", outline_lw=1.3, sil_res=0.02,          # silhouette raster [um]
           bg="white", tdx=0.6, tdy=0.6,                              # time label inset [um]
           overlay_rot=-45.0)          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
 
+
+
+def outline_pe():
+    """Path effects of the numerical outline: white casing under the red line, so it stays visible on any grey of the
+    microscope images in a black-and-white print (red prints at grey 0.44, the images span ~0.35-0.80)."""
+    import matplotlib.patheffects as pe
+    return [pe.Stroke(linewidth=F1["outline_lw"] + 1.0, foreground="white"), pe.Normal()]
 
 def _rot(s, c, deg):
     """Rotate the points s (n, 2) about c by deg degrees (counter-clockwise positive)."""
@@ -300,14 +307,14 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats):
                 sh = _shift(E, k, fr, lv)
                 for s in fr["lv"][lv]["segs"]:
                     s = _rot(s, fr["lv"][lv]["c"], F1["overlay_rot"])          # about the silhouette centroid
-                    ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=F1["outline"], lw=F1["outline_lw"], zorder=6)
+                    ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=F1["outline"], lw=F1["outline_lw"], zorder=6, path_effects=outline_pe())
             else:
                 ax.text(E["size_um"] / 2, 1.0, "past the end\nof the run" if fr is None else "no surface",
                         ha="center", va="bottom", fontsize=S["label_size"], color="white", zorder=8)
         fig.text((x0 - 0.06) / W, (y + tw / 2) / H, "Exp. + Num.", rotation=90, ha="right", va="center",
                  fontsize=S["label_size"])
     from matplotlib.lines import Line2D
-    h = [Line2D([], [], color=F1["outline"], lw=F1["outline_lw"],
+    h = [Line2D([], [], color=F1["outline"], lw=F1["outline_lw"], path_effects=outline_pe(),
                 label=r"Num. $\eta$ = %g Outline" % lv)]
     fig.legend(handles=h, loc="center", bbox_to_anchor=(0.5 + 0.5 * x0 / W, 1 - (F1["title_h"] + F1["legend_h"] / 2) / H),
                ncol=1, frameon=False, fontsize=S["legend_size"], **cc.LEG)

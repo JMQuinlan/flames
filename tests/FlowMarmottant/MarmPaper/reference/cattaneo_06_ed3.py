@@ -41,13 +41,20 @@ from sch20_analysis import _pool_map, _apply_rc, plt
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ED3 = os.path.join(_HERE, "cattaneo2025_ed3.npz")
 PANELS = ("a", "b_con", "b_par", "c")
-MID = dict(color="#00B4E6", lw=1.5, dashes=(2.6, 1.6))   # dashed: the red outline shows where they coincide                          # midplane cut: cyan, apart from the red outline
+MID = dict(color="#00B4E6", lw=0.5, dashes=(2.6, 1.6))   # dashed: the red outline shows where they coincide                          # midplane cut: cyan, apart from the red outline
 LABEL = {"a": "a", "b_con": "b (upper)", "b_par": "b (lower)", "c": "c"}
 # Extra time shift [us] of the simulated outline per panel, on top of the Fig. 1 shift: the outline drawn on the
 # frame at t is the simulation at t - shift.  a: +0.3 us puts the numerical jetting collapse (7.9 us) on the 8.2 us
 # experimental frame (to be stated in the caption).
 SIM_SHIFT = {"a": 0.3}
 
+
+
+def mid_pe():
+    """Midplane cut: black casing under the cyan dashes -- in a black-and-white print it reads as a dark dashed line
+    with a light core, distinct from the outline (dark core, white casing) and from the image greys."""
+    import matplotlib.patheffects as pe
+    return [pe.Stroke(linewidth=MID["lw"] + 0.5, foreground="black"), pe.Normal()]
 
 def load_ed3(panel):
     Z = np.load(ED3)
@@ -109,17 +116,17 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats, azim):
             if fr is not None and fr["lv"].get(lv) is not None:
                 sh = _offset(E, fr, azim)
                 for s in fr["lv"][lv]["segs"]:
-                    ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=F.F1["outline"], lw=F.F1["outline_lw"], zorder=6)
+                    ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=F.F1["outline"], lw=F.F1["outline_lw"], zorder=6, path_effects=F.outline_pe())
                 for s in fr["lv"][lv].get("mid", []):
-                    ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=MID["color"], lw=MID["lw"], dashes=MID["dashes"], zorder=7)
+                    ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=MID["color"], lw=MID["lw"], dashes=MID["dashes"], zorder=7, path_effects=mid_pe())   # thin cased core on top of the wider outline: both visible where they coincide
             else:
                 ax.text(E["size_um"] / 2, 1.0, "past the end\nof the run" if fr is None else "no surface",
                         ha="center", va="bottom", fontsize=S["label_size"], color="white", zorder=8)
         fig.text((x0 - 0.06) / W, (y + tw / 2) / H, "Exp. + Num.", rotation=90, ha="right", va="center",
                  fontsize=S["label_size"])
     from matplotlib.lines import Line2D
-    h = [Line2D([], [], color=F.F1["outline"], lw=F.F1["outline_lw"], label=r"Num. $\eta$ = %g Outline" % lv),
-         Line2D([], [], color=MID["color"], lw=MID["lw"], dashes=MID["dashes"], label=r"Num. $\eta$ = %g Midplane" % lv),
+    h = [Line2D([], [], color=F.F1["outline"], lw=F.F1["outline_lw"], path_effects=F.outline_pe(), label=r"Num. $\eta$ = %g Outline" % lv),
+         Line2D([], [], color=MID["color"], lw=MID["lw"], dashes=MID["dashes"], path_effects=mid_pe(), label=r"Num. $\eta$ = %g Midplane" % lv),
          Line2D([], [], color="0.35", lw=1.3, dashes=(3.0, 2.0), label="Substrate (Exp.)")]
     fig.legend(handles=h, loc="center", bbox_to_anchor=(0.5 + 0.5 * x0 / W, 1 - (F.F1["title_h"] + F.F1["legend_h"] / 2) / H),
                ncol=3, frameon=False, fontsize=S["legend_size"], **cc.LEG)

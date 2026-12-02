@@ -9,6 +9,9 @@ Defaults set here for 06Exp: paper time axis ending at 12 us everywhere; GIFs = 
 only, _bubble3d_side level side view with the substrate at the bottom, as the experimental imagery); the
 gas-thermodynamics figure is off (--thermo-fig turns it on).
 
+Spectrum  <stem>_spectrum, <stem>_spectrogram (cattaneo_06_spectrum.py): sub-/ultraharmonic content of R(t),
+simulation vs experiment vs Cattaneo model (--no-spectrum skips).
+
 Pressure map  <stem>_pmap.{png,eps}: p - p_inf [kPa] (blue = below, red = above the ambient pressure, symmetric-log
 scale) against time (Cattaneo Fig. 2a axis, 0..12 us) and distance r from the bubble centre (gas-volume centroid of
 each plotfile) along two rays, (a) away from the substrate (-z, the side the jet forms on) and (b) parallel to the
@@ -188,6 +191,8 @@ def add_args(ap):
     g.add_argument("--ed3", default=None, metavar="P,P",
                    help="Extended Data Fig. 3 panels to draw (a, b_con, b_par, c; default: those within 3%% of the run R0)")
     g.add_argument("--pmap-rmax", type=float, default=4.0, metavar="N", help="pressure-map radius range in R0 (default 4)")
+    import cattaneo_06_spectrum
+    cattaneo_06_spectrum.add_args(g)
     return g
 
 
@@ -220,6 +225,9 @@ def radii(a, C, plotdir, figdir):
 
 def post(a, C, plotdir, figdir, sim, case_tag="hi"):
     geom = sim["geom"] if sim else (a.geom or cc.geometry(plotdir))
+    if not getattr(a, "no_spectrum", False):
+        import cattaneo_06_spectrum
+        cattaneo_06_spectrum.spectrum_figures(a, C, plotdir, figdir, case_tag)
     if not a.no_fig1:
         if geom == "full":
             import cattaneo_06_fig1
