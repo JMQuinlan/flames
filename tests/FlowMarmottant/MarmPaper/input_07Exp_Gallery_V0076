@@ -1,0 +1,213 @@
+# ===== 07Exp: APS Gallery of Fluid Motion V0076 (Cattaneo, Presse, Shakya, Supponen, ETH Zurich), "Jet formation of
+# ultrasound-driven microbubbles near a substrate" -- the first clip of the video (tareno-media.mp4, 0:23-0:36):
+#   UNCOATED AIR bubble in water resting under a GLASS substrate, R = 36 um, P = 30 kPa, f = 100 kHz, filmed at 500k FPS
+#   (labels in the video); Bo ~ 1e-3, Oh ~ 1e-2 (their intro slide).  Harmonic shape oscillation, then half-harmonic
+#   (Faraday) mode, then a Longuet-Higgins jet after each conical collapse of the bulge.
+# Built from input_06Exp_Cattaneo_HighPa (same solver options, same full-3D layout with the substrate as the top face)
+# with every length scaled by 36 / 2.95 = 12.2034 so the RESOLUTION IS IDENTICAL (n_cell 64 64 40, max_level 4,
+# R0/dx_finest 25.6, eps/dx_finest 2, gap bubble-wall 2.6 eps, stand-off 1.20, box 40 R0 wide), and:
+#   * no shell: marmottant = 0 (constant sigma = 0.0728 N/m, clean air-water interface), no shell.* keys (kappa_s = 0)
+#   * gas AIR (gamma 1.4, Rg 287), rho 1.2549 kg/m^3 at the Laplace pressure p0 + 2 sigma/R0, 295 K; k_air 0.026 W/m/K
+#     (Pe = w R0^2 / D_air ~ 37: closer to adiabatic than 06Exp, conduction kept on)
+#   * drive p_a = 30 kPa, f = 100 kHz on the 5 open faces (spherical radiation condition about the bubble), envelope
+#     reference/gallery_v0076_envelope.dat: sin^2 ramp over 2 cycles then constant (the video gives no pulse shape)
+#   * substrate: glass, no-slip wall, complete wetting (contact angle 0: a water film stays between gas and glass)
+#   * water as 06Exp (rho 997.8, c 1481, mu 0.954e-3)
+# Box 1.44 mm << wavelength 14.8 mm (cos(kz) > 0.93 over the box): uniform drive, as 06Exp.
+# Resonance: f_Minnaert(36 um) ~ 91 kHz, so f/f0 ~ 1.1 (06Exp ~0.9).
+# Time: the video clip starts after the burst start and shows the first jet ~23 cycles into the clip, so the run goes
+#   to 40 cycles (400 us); plotfiles every 1 us (10 per cycle, 2x the 500k FPS camera).  Restartable for more.
+# Cost (scaled from 06Exp): dt ~12x larger, cycle 10x longer -> ~0.8x the 06Exp cost PER CYCLE; 40 cycles ~3-4x the
+#   06Exp HighPa run (fewer if the 30 kPa bubble stays closer to R0).  Analysis: cattaneo_06_v0076.py.
+alamo.program = hydro2
+plot_file = /mmfs1/home/ttryon/flames/bin/tests/FlowMarmottant/MarmPaper/output_07Exp_Gallery_V0076
+
+### OUTPUT ###
+amr.plot_int       = -1
+amr.plot_dt        = 1.000000e-06    # 10 frames per 100 kHz cycle (2x the 500k FPS camera)
+amr.thermo.plot_dt = 1.000000e-08    # thermo.dat: gas_volume (R_vol), gas_pressure_int, kinetic_energy, interface_area
+plot_minimal       = 1
+
+### MESH ###
+amr.max_grid_size  = 8    # 2026-11-14: was 16 (measured with blocking_factor 8, 8 ranks: 25 -> 103 finest boxes, 1.7x faster); allows 64 tasks
+amr.blocking_factor = 8    # 2026-11-14: was 16 (measured: finest cells 110592 -> 52736, 1.5x faster; 4 gives no further gain)
+amr.regrid_int     = 10
+amr.grid_eff       = 0.8
+amr.max_level      = 4
+amr.n_error_buf    = 4   # 2026-11-10: was 16 (2.4x fewer finest cells, 1.9x faster; band still tagged by grad eta)
+nghost = 4
+
+### GEOMETRY -- full bubble under the substrate (06Exp x 12.2034) ###
+geometry.prob_lo     = -7.200000e-04 -7.200000e-04 -8.566780e-04
+geometry.prob_hi     = 7.200000e-04 7.200000e-04 4.332203e-05   # top face = glass substrate, 43.32 um above the bubble centre (gap 7.32 um = 2.6 eps)
+geometry.is_periodic = 0 0 0
+amr.n_cell           = 64 64 40     # base dx 2.25e-05 in all directions; finest dx 1.40625e-06 (R0/dx 25.6)
+
+### TIME ###
+timestep                = 1.0e-12
+dynamictimestep.on      = 1
+dynamictimestep.verbose = 0
+dynamictimestep.max     = 1.0e-8
+dynamictimestep.min     = 1.0e-18
+cfl                     = 0.9
+stop_time               = 4.000000e-04    # 40 cycles of 100 kHz
+
+### INTERFACE ###
+eta.ic.type = expression
+eta.ic.expression.constant.epsilon = 2.812500e-06    # eps/dx_finest = 2
+eta.ic.expression.constant.R0      = 3.600000e-05
+eta.ic.expression.region0 = "0.5*(1 + tanh((sqrt(x*x + y*y + z*z) - R0)/epsilon))"
+epsilon = eta.ic.expression.constant.epsilon
+
+### EOS: 0 = water (stiffened gas), 1 = air ###
+eos0.gamma = 2.35
+eos0.p0    = 9.311895e+08   # c_water = 1481 m/s at rho 997.8 (paper)
+eos0.cv    = 2343.6161      # calibrated: T_water = 295 K at p0
+eos0.cp    = 5507.4978      # = gamma cv
+eos1.gamma = 1.4        # air, Rg 287 J/kg/K
+eos1.p0    = 0.0
+eos1.cv    = 717.5      # Rg/(gamma-1)
+eos1.cp    = 1004.5     # gamma cv
+
+### INITIAL CONDITIONS ###
+density0.ic.type = expression
+density0.ic.expression.region0 = "997.8"
+density1.ic.type = expression
+density1.ic.expression.region0 = "1.2549"        # air ideal gas at p_b = 106244 Pa (Laplace) and 295 K
+velocity0.ic.type = expression
+velocity0.ic.expression.region0 = "0.0"
+velocity0.ic.expression.region1 = "0.0"
+velocity0.ic.expression.region2 = "0.0"
+velocity1.ic.type = expression
+velocity1.ic.expression.region0 = "0.0"
+velocity1.ic.expression.region1 = "0.0"
+velocity1.ic.expression.region2 = "0.0"
+pressure0.ic.type = expression
+pressure0.ic.expression.constant.p_inf = 1.022000e+05
+pressure0.ic.expression.constant.p_b   = 1.022000e+05
+pressure0.ic.expression.constant.R0    = 3.600000e-05
+pressure0.ic.expression.region0 = "p_inf"
+pressure1.ic.type = expression
+pressure1.ic.expression.constant.p_b = 1.062444e+05      # Laplace: p0 + 2 sigma / R0 (clean interface)
+pressure1.ic.expression.region0 = "p_b"
+equalize_ic_pressure = 1
+
+### MATERIAL (no shell) ###
+mu0   = 9.5400e-04   # water (paper)
+mu0_b = 0.0
+mu1   = 0.0
+mu1_b = 0.0
+apply_surface_tension = 1
+sigma = 0.0728                   # clean air-water interface
+pref  = 0.0
+marmottant = 0                          # uncoated bubble: constant sigma, no shell terms
+face.two_pressure   = 1                 # option 10: face rebuild keeps gas at its own pressure
+relax.opt8          = 1                 # option 8=1: trace gas keeps its own energy
+relax.trace_pT      = 3                 # trace gas frozen below the cutoff (fixes cold gas, 2026-11-12)
+thermal.alpha_min   = 1.0e-4
+nscbc.spherical     = 1                 # spherical (Bayliss-Turkel) radiation condition; plane wave rejected
+thermal.dt_limit    = 1                 # conduction diffusion limit in dt (default 1; fixes fine-grid NaN at max expansion)
+visc.relax_cell_local = 0               # 0 = viscous relaxation jump integrated along grad eta in the band (Option 1, default); 1 = old per-cell
+
+### BOUNDARY CONDITIONS -- full domain: rigid substrate (zhi) + 5 driven NSCBC faces ###
+# Drive: p_target(t) = p_inf + drive_amp sin(drive_omega t) * envelope on every NSCBC face (2-cycle ramp, then constant).  Spherical radiation condition centred on the bubble (origin).
+nscbc.drive_envelope = ./tests/FlowMarmottant/MarmPaper/reference/gallery_v0076_envelope.dat
+nscbc.drive_t0       = 0.0
+nscbc.drive_center   = 0.0 0.0 0.0
+nscbc.xlo.type     = outflow
+nscbc.xlo.target_p = 1.022000e+05
+nscbc.xlo.sigma    = 0.6
+nscbc.xlo.beta     = 0.5
+nscbc.xlo.L_ref    = 2.250000e-06
+nscbc.xlo.drive_amp   = 3.000000e+04   # 30 kPa (video label)
+nscbc.xlo.drive_omega = 6.283185e+05   # 100 kHz
+nscbc.xhi.type     = outflow
+nscbc.xhi.target_p = 1.022000e+05
+nscbc.xhi.sigma    = 0.6
+nscbc.xhi.beta     = 0.5
+nscbc.xhi.L_ref    = 2.250000e-06
+nscbc.xhi.drive_amp   = 3.000000e+04   # 30 kPa (video label)
+nscbc.xhi.drive_omega = 6.283185e+05   # 100 kHz
+nscbc.ylo.type     = outflow
+nscbc.ylo.target_p = 1.022000e+05
+nscbc.ylo.sigma    = 0.6
+nscbc.ylo.beta     = 0.5
+nscbc.ylo.L_ref    = 2.250000e-06
+nscbc.ylo.drive_amp   = 3.000000e+04   # 30 kPa (video label)
+nscbc.ylo.drive_omega = 6.283185e+05   # 100 kHz
+nscbc.yhi.type     = outflow
+nscbc.yhi.target_p = 1.022000e+05
+nscbc.yhi.sigma    = 0.6
+nscbc.yhi.beta     = 0.5
+nscbc.yhi.L_ref    = 2.250000e-06
+nscbc.yhi.drive_amp   = 3.000000e+04   # 30 kPa (video label)
+nscbc.yhi.drive_omega = 6.283185e+05   # 100 kHz
+nscbc.zlo.type     = outflow
+nscbc.zlo.target_p = 1.022000e+05
+nscbc.zlo.sigma    = 0.6
+nscbc.zlo.beta     = 0.5
+nscbc.zlo.L_ref    = 2.250000e-06
+nscbc.zlo.drive_amp   = 3.000000e+04   # 30 kPa (video label)
+nscbc.zlo.drive_omega = 6.283185e+05   # 100 kHz
+nscbc.zhi.type     = none     # rigid substrate (no NSCBC)
+eta.bc.type.xlo = neumann
+eta.bc.type.xhi = neumann
+eta.bc.type.ylo = neumann
+eta.bc.type.yhi = neumann
+eta.bc.type.zlo = neumann
+eta.bc.type.zhi = REFLECT_EVEN
+eta.contact_angle.zhi = 0     # clean glass under water is hydrophilic: complete wetting, a water film stays between
+                              # gas and glass (contact angle through the liquid 0 deg)
+density.bc.type.xlo = nscbc_outflow
+density.bc.type.xhi = nscbc_outflow
+density.bc.type.ylo = nscbc_outflow
+density.bc.type.yhi = nscbc_outflow
+density.bc.type.zlo = nscbc_outflow
+density.bc.type.zhi = REFLECT_EVEN
+energy.bc.type.xlo = nscbc_outflow
+energy.bc.type.xhi = nscbc_outflow
+energy.bc.type.ylo = nscbc_outflow
+energy.bc.type.yhi = nscbc_outflow
+energy.bc.type.zlo = nscbc_outflow
+energy.bc.type.zhi = REFLECT_EVEN
+momentum.bc.type.xlo = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.xhi = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.ylo = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.yhi = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.zlo = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.zhi = REFLECT_ODD REFLECT_ODD REFLECT_ODD   # no-slip, no-penetration wall: u = 0 on the face
+
+eta_refinement_criterion   = 1.0e-1
+omega_refinement_criterion = 1.0e+10
+p_refinement_criterion     = 1.0e+10
+rho_refinement_criterion   = 1.0e+10
+gradu_refinement_criterion = 1.0e+10
+
+### NUMERICS ###
+cutoff = 1.0e-4
+Riemann_Solver.type = hllc
+Limiter.type        = muscl2
+# THINC qq (second round; uncomment these three lines and comment out Limiter.type above):
+# Limiter.type       = thinc
+# Limiter.thinc.thinc_base = muscl2
+# Limiter.thinc.thinc_mode = qq       # key is Limiter.thinc.<key> (Limiter.thinc_mode is silently ignored)
+integration.type    = RungeKutta
+integration.rk.type = 3
+visc_subcycle              = 1       # bulk + shell viscous terms sub-cycled
+visc.flux_form             = 1       # bulk viscous stress as conservative face fluxes (harmonic face mu); the old expanded form
+                                     # mu lap(u) + grad(mu).grad(u) runs away in light band-tail cells at fine dx (2D jet crash 2026-11-19)
+thermal.k0                 = 0.6     # water [W/m/K]
+thermal.k1                 = 0.026   # air [W/m/K]
+thermal.conduction         = 2       # per-phase Fourier conduction (mode 2 since the 2026-11-23 merge; 1 = mixture T) (2026-11-10: micro bubbles are
+thermal.subcycle           = 1       # 2026-11-26: conduction as its own sub-cycled operator (N from the exact stability bound),
+                                     #   out of the global dt; INCLINE 06Exp sat 40x below the acoustic dt on level 4
+thermal.exchange           = 1       #   near-isothermal, Pe = w R^2/D ~ 2-16; adiabatic gas is too stiff)
+relax_diag                 = 0
+diag.step                  = 1       # 2026-12-01: one STEPDIAG line per coarse step (wall time split, max sub-cycle N per operator, cells/boxes per level)
+diag.step_bigN             = 1000    #   plus an immediate mid-step line for any sub-cycle with N >= 1000 (caps: bulk 1000, shell 8192, cond 10000)
+apply_weight          = 0
+apply_vaporization    = 0
+grav                  = 0.0
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0 0.0
+q.ic.constant.value  = 0.0 0.0

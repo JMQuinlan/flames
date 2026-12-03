@@ -17,6 +17,10 @@ Outputs (<figdir>/<stem>...):
                   the bubble centre coloured by p - p_inf, eta contour, flipped up-down when the run has a substrate
                   (06Exp) so the substrate is at the BOTTOM as in the 3-D side view; substrate shaded with its edge.
                   Much faster to render than 3dcut and the pressure is not hidden behind the shell.
+  _bubble_ucut.gif (kind ucut, 06Exp default) the pcut slice coloured by the speed |u| [m/s] (light -> dark YlGnBu,
+                  0 .. 99.5th percentile over all frames, --gif-umax), streamlines of the in-plane velocity with arrows
+                  (thin, dark), eta contour (thick, white-cased), substrate at the bottom: the flow into the jet and
+                  along the wall.
   _bubble3d_side.gif (--gif-3d, full only) level side view, substrate at the bottom (06Exp).
   Every GIF is also written for the eta = 0.35 level (gas side of the diffuse band): <name>_eta035.gif, blue
   isosurface / blue contour, "eta = 0.35" next to the time stamp (GIF iso_levels).
@@ -53,6 +57,7 @@ from sch20_analysis import _yt, _pool_map, _apply_rc, plt
 
 FIELD_P = ("boxlib", "pressure")
 FIELD_E = ("boxlib", "eta")
+FIELD_U = tuple(("boxlib", "velocity" + c) for c in "xyz")
 _PLANES = {"xz": (0, 2, 1), "xy": (0, 1, 2), "yz": (1, 2, 0)}     # (horizontal, vertical, normal) axes
 _AX = "xyz"
 
@@ -64,7 +69,11 @@ GIF = dict(cmap="RdBu_r", bad="0.72", iface_color="k", iface_lw=2.0, p_contour_l
            side_elev=0.0, side_azim=45.0, wall_color="0.80", wall_edge="0.35",
            # every GIF is written for each interface level: eta = 0.5 (the interface, coated-bubble orange / black
            # contour) and eta = 0.35 (gas side of the diffuse band, blue; files end in _eta035)
-           iso_levels=(0.5, 0.35), iso_surface={0.35: "#3D7FD6"}, iso_contour={0.35: "#0B4FA8"})
+           iso_levels=(0.5, 0.35), iso_surface={0.35: "#3D7FD6"}, iso_contour={0.35: "#0B4FA8"},
+           # ucut (2-D velocity cut): speed |u| on a light-to-dark sequential map (prints as a grey ramp), in-plane
+           # streamlines with arrows (thin, dark) and the eta contour (thick, white-cased) on top
+           u_cmap="YlGnBu", u_cmap_range=(0.0, 0.92), stream_lw=0.55, stream_color="0.10", stream_density=1.25,
+           stream_arrow=0.75)
 
 
 def _iso_tag(level):
@@ -191,7 +200,8 @@ def _cgrid(ds, lev, c0, dims, fields):
 
 
 def _plane_cut(ds, geom, plane, half, centre):
-    """p, eta on the finest-level plane through `centre` (normal axis plane[2]), a (2m x 2m) canvas
+    """p, eta and the velocity (in-plane components along plane[0], plane[1] and the normal one) on the
+    finest-level plane through `centre` (normal axis plane[2]), a (2m x 2m) canvas
     of cell-centred samples at offsets (i - m + 0.5) dx from the centre; NaN outside the domain.
     Octant: the first cell layer of the symmetry plane, mirrored."""
     iu, iv, inn = _PLANES[plane]
@@ -205,14 +215,17 @@ def _plane_cut(ds, geom, plane, half, centre):
         dims = [2, 2, 2]               # >= 2 along the normal: yt treats a 1-cell extent as a reduced dimension
         dims[iu], dims[iv] = mu, mv
         cg = ds.covering_grid(lev, left_edge=lo, dims=dims)
-        P, E = (np.take(np.asarray(cg[f].d, float), 0, axis=inn) for f in (FIELD_P, FIELD_E))   # axes in index order
+        P, E, Vu, Vv, Vn = (np.take(np.asarray(cg[f].d, float), 0, axis=inn)
+                            for f in (FIELD_P, FIELD_E, FIELD_U[iu], FIELD_U[iv], FIELD_U[inn]))   # axes in index order
         if iu > iv:
-            P, E = P.T, E.T
-        P = np.concatenate([P[::-1], P], 0); P = np.concatenate([P[:, ::-1], P], 1)
-        E = np.concatenate([E[::-1], E], 0); E = np.concatenate([E[:, ::-1], E], 1)
+            P, E, Vu, Vv, Vn = P.T, E.T, Vu.T, Vv.T, Vn.T
+        def mir(A, su=1.0, sv=1.0):    # mirror about both symmetry planes; the normal velocity changes sign
+            A = np.concatenate([su * A[::-1], A], 0)
+            return np.concatenate([sv * A[:, ::-1], A], 1)
+        P, E, Vu, Vv, Vn = mir(P), mir(E), mir(Vu, su=-1.0), mir(Vv, sv=-1.0), mir(Vn)
         u = (np.arange(-mu, mu) + 0.5) * dx[iu]
         v = (np.arange(-mv, mv) + 0.5) * dx[iv]
-        return u, v, P, E
+        return u, v, P, E, Vu, Vv, Vn
     # full: canvas around the cell containing the centre, clipped to the domain
     ic = np.floor((centre - dle) / dx).astype(int)
     m = [int(np.ceil(half / dx[a])) + 1 for a in range(3)]
@@ -222,8 +235,7 @@ def _plane_cut(ds, geom, plane, half, centre):
     c1 = {a: min(i1[a], nf[a]) for a in (iu, iv)}
     u = dle[iu] + (np.arange(i0[iu], i1[iu]) + 0.5) * dx[iu] - centre[iu]
     v = dle[iv] + (np.arange(i0[iv], i1[iv]) + 0.5) * dx[iv] - centre[iv]
-    P = np.full((len(u), len(v)), np.nan)
-    E = np.full((len(u), len(v)), np.nan)
+    P, E, Vu, Vv, Vn = (np.full((len(u), len(v)), np.nan) for _ in range(5))
     if c1[iu] > c0[iu] and c1[iv] > c0[iv]:
         lo = dle.copy()
         dims = [2, 2, 2]               # >= 2 along the normal: yt treats a 1-cell extent as a reduced dimension
@@ -232,12 +244,12 @@ def _plane_cut(ds, geom, plane, half, centre):
         lo[iu], lo[iv] = dle[iu] + c0[iu] * dx[iu], dle[iv] + c0[iv] * dx[iv]
         lo[inn] = dle[inn] + k0 * dx[inn]
         dims[iu], dims[iv] = c1[iu] - c0[iu], c1[iv] - c0[iv]
-        cg = _cgrid(ds, lev, np.rint((lo - dle) / dx).astype(int), dims, (FIELD_P, FIELD_E))
+        cg = _cgrid(ds, lev, np.rint((lo - dle) / dx).astype(int), dims, (FIELD_P, FIELD_E, FIELD_U[iu], FIELD_U[iv], FIELD_U[inn]))
         su = slice(c0[iu] - i0[iu], c1[iu] - i0[iu]); sv = slice(c0[iv] - i0[iv], c1[iv] - i0[iv])
-        for A, f in ((P, FIELD_P), (E, FIELD_E)):
+        for A, f in ((P, FIELD_P), (E, FIELD_E), (Vu, FIELD_U[iu]), (Vv, FIELD_U[iv]), (Vn, FIELD_U[inn])):
             x = np.take(cg[f], kn - k0, axis=inn)   # axes (iu, iv) in index order
             A[su, sv] = x if iu < iv else x.T
-    return u, v, P, E
+    return u, v, P, E, Vu, Vv, Vn
 
 
 def _surface(ds, geom, half, centre, level=0.5):
@@ -288,11 +300,13 @@ def _extract(args):
         return dict(t=t, kind="radial", r=r, p=cg[FIELD_P].d[:, 0, 0].copy(), eta=cg[FIELD_E].d[:, 0, 0].copy(),
                     centre=np.zeros(3), tri=None)
     centre = gas_centroid(ds) if geom == "full" else np.zeros(3)
-    u, v, P, E = _plane_cut(ds, geom, plane, half, centre)
+    u, v, P, E, Vu, Vv, Vn = _plane_cut(ds, geom, plane, half, centre)
     tris = {lv: _surface(ds, geom, half, centre, lv) for lv in GIF["iso_levels"]} if want3d else {}
     # substrate (top face, z = z_hi) above the gas centroid; full 3-D runs only (06Exp)
     wall = float(ds.domain_right_edge[2]) - centre[2] if geom == "full" else None
-    return dict(t=t, kind="plane", u=u, v=v, P=P, E=E, centre=centre, tri=tris.get(0.5), tris=tris, wall=wall)
+    return dict(t=t, kind="plane", u=u, v=v, P=P, E=E, Vu=Vu.astype(np.float32), Vv=Vv.astype(np.float32),
+                Sp=np.sqrt(Vu ** 2 + Vv ** 2 + Vn ** 2).astype(np.float32),
+                centre=centre, tri=tris.get(0.5), tris=tris, wall=wall)
 
 
 # =========================================================================================== #
@@ -408,6 +422,81 @@ def _draw_field(ax, fr, half, ctx):
     return im
 
 
+def _speed_scale(frames, half, umax=None):
+    """|u| colour limit [m/s]: 99.5th percentile of the speed in the view over all frames, rounded up (1/2/5)."""
+    if umax is not None:
+        return float(umax)
+    h = half
+    vals = [fr["Sp"][np.ix_(np.abs(fr["u"]) <= h, np.abs(fr["v"]) <= h)].ravel() for fr in frames
+            if fr.get("kind") == "plane" and fr.get("Sp") is not None]
+    vals = np.concatenate(vals) if vals else np.array([1.0])
+    vals = vals[np.isfinite(vals)]
+    return float(_nice_up(np.percentile(vals, 99.5))) if vals.size else 1.0
+
+
+def _draw_velocity(ax, fr, half, ctx):
+    """ucut: the pcut slice (same plane, centre, flip and substrate) coloured by the speed |u| (all three components),
+    with streamlines of the in-plane velocity (direction arrows) and the eta contour.  Returns the image."""
+    S = ctx["S"]
+    u, v, E = fr["u"], fr["v"], fr["E"]
+    Vu, Vv, Sp = (np.asarray(fr[k], float) for k in ("Vu", "Vv", "Sp"))
+    wall = fr.get("wall")
+    flip = wall is not None and np.isfinite(wall)
+    if flip:                                   # z -> -z (substrate at the bottom); the vertical velocity flips too
+        v, E, Vu, Vv, Sp = -v[::-1], E[:, ::-1], Vu[:, ::-1], -Vv[:, ::-1], Sp[:, ::-1]
+    um = 1e6
+    lo, hi = GIF["u_cmap_range"]
+    base = matplotlib.colormaps[GIF["u_cmap"]]
+    cmap = matplotlib.colors.ListedColormap(base(np.linspace(lo, hi, 256)))
+    cmap.set_bad(GIF["bad"])
+    du, dv = (u[1] - u[0]) * um, (v[1] - v[0]) * um
+    im = ax.imshow(np.ma.masked_invalid(Sp).T, origin="lower", cmap=cmap, vmin=0.0, vmax=ctx["umax"],
+                   extent=(u[0] * um - du / 2, u[-1] * um + du / 2, v[0] * um - dv / 2, v[-1] * um + dv / 2),
+                   interpolation="nearest", rasterized=True)
+    h = half * um
+    # streamlines of the in-plane velocity on the (uniform) cut grid, cropped to the view
+    ku = np.abs(u) <= half * 1.02; kv = np.abs(v) <= half * 1.02
+    U = np.ma.masked_invalid(Vu[np.ix_(ku, kv)].T); V = np.ma.masked_invalid(Vv[np.ix_(ku, kv)].T)
+    if np.ma.count(U) > 4 and float(np.ma.max(np.hypot(U, V))) > 0:
+        ax.streamplot(u[ku] * um, v[kv] * um, U, V, density=GIF["stream_density"], color=GIF["stream_color"],
+                      linewidth=GIF["stream_lw"], arrowsize=GIF["stream_arrow"], arrowstyle="-|>", minlength=0.15,
+                      broken_streamlines=True, zorder=2)
+    Ef = np.where(np.isfinite(E), E, 1.0)
+    lv = ctx["iso"]
+    if np.nanmin(E) < lv < np.nanmax(E):
+        import matplotlib.patheffects as pe
+        cs = ax.contour(u * um, v * um, Ef.T, levels=[lv], colors=ctx["iface_color"], linewidths=GIF["iface_lw"],
+                        zorder=3)
+        cs.set(path_effects=[pe.Stroke(linewidth=GIF["iface_lw"] + 1.6, foreground="white"), pe.Normal()])
+    if flip and -wall * um > -h:
+        zw = -wall * um
+        ax.axhspan(-h, zw, color=GIF["wall_color"], lw=0, zorder=4)
+        ax.axhline(zw, color=GIF["wall_edge"], lw=1.4, zorder=5)
+    ax.set_xlim(-h, h); ax.set_ylim(-h, h); ax.set_aspect("equal")
+    ax.set_facecolor(GIF["bad"])
+    iu, iv, _ = _PLANES[ctx["plane"]]
+    if ctx["geom"] == "full":
+        lu = r"$%s - %s_\mathrm{c}$" % (_AX[iu], _AX[iu])
+        lvl = (r"$%s_\mathrm{c} - %s$" if flip else r"$%s - %s_\mathrm{c}$") % (_AX[iv], _AX[iv])
+    else:
+        lu, lvl = (r"$%s$" % _AX[i] for i in (iu, iv))
+    ax.set_xlabel(lu + "  [µm]"); ax.set_ylabel(lvl + "  [µm]")
+    stamp = r"$t$ = %.2f µs" % (fr["t"] * um + ctx["toff_sim"]) + ctx.get("iso_note", "")
+    ax.text(0.03, 0.97, stamp, transform=ax.transAxes, ha="left", va="top", fontsize=S["label_size"], zorder=6,
+            bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none"))
+    return im
+
+
+def _colorbar_speed(fig, cax, im, ctx):
+    cb = fig.colorbar(im, cax=cax)
+    cb.ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
+    cb.ax.yaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%g"))
+    cb.ax.tick_params(labelsize=ctx["S"]["tick_size"], direction="out", right=True, left=False)
+    cb.set_label(r"$|\mathbf{u}|$  [m/s]", fontsize=ctx["S"]["label_size"])
+    cb.outline.set_linewidth(ctx["S"]["axes_width"])
+    return cb
+
+
 def _colorbar(fig, cax, im, ctx, marks=True):
     cb = fig.colorbar(im, cax=cax, ticks=_cbar_ticks(ctx["vmax"], ctx["lin"]))
     cb.ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(_fmt_kpa))
@@ -448,7 +537,15 @@ def _render(args):
     kind, fr, ctx, png = args
     S = ctx["S"]
     _apply_rc(S)
-    if kind in ("bubble", "pcut"):
+    if kind == "ucut":
+        W, H = GIF["size_bubble"]
+        fig = plt.figure(figsize=(W, H))
+        ax = fig.add_axes([0.80 / W, 0.55 / H, 2.85 / W, 2.85 / H])
+        cax = fig.add_axes([3.75 / W, 0.55 / H, 0.12 / W, 2.85 / H])
+        im = _draw_velocity(ax, fr, ctx["half"], ctx)
+        _colorbar_speed(fig, cax, im, ctx)
+        fig.text(0.5, 1.0 - 0.12 / H, ctx["title_short"], ha="center", va="top", fontsize=S["label_size"])
+    elif kind in ("bubble", "pcut"):
         W, H = GIF["size_bubble"]
         fig = plt.figure(figsize=(W, H))
         ax = fig.add_axes([0.80 / W, 0.55 / H, 2.85 / W, 2.85 / H])
@@ -827,13 +924,16 @@ def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None):
                dpi=a.gif_dpi, bubble_color=S["bubble_color"][True], iso=0.5, iface_color=GIF["iface_color"],
                title=cc.paper_title(C), title_short=cc.paper_title(C))
 
+    if getattr(a, "gif_kinds", None) is None or "ucut" in a.gif_kinds.split(","):
+        ctx["umax"] = _speed_scale(frames, half, getattr(a, "gif_umax", None))
+        print("  [gif] ucut colour scale |u| 0 .. %g m/s" % ctx["umax"])
     ext = [float(np.abs(T).max()) for f in frames for T in f.get("tris", {}).values() if T is not None]
     ctx["lim3d"] = 1.04 * max(ext) if ext else half                   # fixed 3-D box: size changes stay visible
     ctx["cut_half"] = cut_half
 
     root = os.path.join(figdir, a.stem + "_gif_frames")
     outs = []
-    todo = (("bubble", "_bubble"), ("pair", "_bubble_R"), ("pcut", "_bubble_pcut")) \
+    todo = (("bubble", "_bubble"), ("pair", "_bubble_R"), ("pcut", "_bubble_pcut"), ("ucut", "_bubble_ucut")) \
         + ((("3d", "_bubble3d"), ("3dcut", "_bubble3d_cut"), ("3dcutshell", "_bubble3d_cutshell")) if want3d else ()) \
         + ((("3dside", "_bubble3d_side"),) if (want3d and geom == "full") else ())
     if getattr(a, "gif_kinds", None):
@@ -880,8 +980,9 @@ def add_args(ap):
     g.add_argument("--gif-tmax", type=float, default=None, metavar="T",
                    help="last frame time [us] on the --gif-time axis (default: every plotfile)")
     g.add_argument("--gif-kinds", default=None, metavar="LIST",
-                   help="comma list of GIFs to write from bubble,pair,pcut,3d,3dcut,3dcutshell,3dside (default: all enabled; "
-                        "pcut = 2-D pressure cut, substrate at the bottom; 3dside = level side view, substrate at the bottom, full 3-D runs only)")
+                   help="comma list of GIFs to write from bubble,pair,pcut,ucut,3d,3dcut,3dcutshell,3dside (default: all enabled; "
+                        "pcut = 2-D pressure cut, substrate at the bottom; ucut = the same cut coloured by |u| with streamlines; 3dside = level side view, substrate at the bottom, full 3-D runs only)")
+    g.add_argument("--gif-umax", type=float, default=None, help="ucut colour limit |u| [m/s] (default auto, 99.5th percentile)")
     g.add_argument("--gif-dpi", type=int, default=GIF["dpi"], help="frame dpi (default %d)" % GIF["dpi"])
     g.add_argument("--gif-thermo-v0", default=None, metavar="V0|THERMO",
                    help="gas volume at t = 0 for the thermo.dat radius (number, or a reference thermo.dat whose "

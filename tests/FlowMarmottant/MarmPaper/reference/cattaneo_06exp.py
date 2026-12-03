@@ -9,6 +9,9 @@ Defaults set here for 06Exp: paper time axis ending at 12 us everywhere; GIFs = 
 only, _bubble3d_side level side view with the substrate at the bottom, as the experimental imagery); the
 gas-thermodynamics figure is off (--thermo-fig turns it on).
 
+V0076     <stem>_v0076, <stem>_v0076_overlay (cattaneo_06_v0076.py, HighPa): the APS Gallery of Fluid Motion V0076
+          video (uncoated R = 36 um bubble on glass, 100 kHz), aligned on the first jet in drive cycles, size in R
+          (--no-v0076 skips, --v0076-jet T sets the simulation first-jet time).
 Spectrum  <stem>_spectrum, <stem>_spectrogram (cattaneo_06_spectrum.py): sub-/ultraharmonic content of R(t),
 simulation vs experiment vs Cattaneo model (--no-spectrum skips).
 
@@ -178,7 +181,7 @@ def add_args(ap):
     # 06Exp defaults: paper time to 12 us, the three 3-D GIFs, no thermo figure
     # sim_shift: the full-sphere 06Exp simulation runs a near-constant ~0.25 us behind the experiment (one
     # transducer; the response delay is not in the model), so its time is moved left by 0.25 us (--sim-shift 0)
-    ap.set_defaults(gif=True, gif_3d=True, gif_tmax=T_PAPER_END, gif_kinds="3d,pcut,3dcutshell,3dside", no_thermo_fig=True,
+    ap.set_defaults(gif=True, gif_3d=True, gif_tmax=T_PAPER_END, gif_kinds="3d,pcut,ucut,3dcutshell,3dside", no_thermo_fig=True,
                     sim_shift=-0.25)
     g.add_argument("--no-gif", dest="gif", action="store_false", help="skip the GIFs")
     g.add_argument("--thermo-fig", dest="no_thermo_fig", action="store_false",
@@ -193,6 +196,8 @@ def add_args(ap):
     g.add_argument("--pmap-rmax", type=float, default=4.0, metavar="N", help="pressure-map radius range in R0 (default 4)")
     import cattaneo_06_spectrum
     cattaneo_06_spectrum.add_args(g)
+    import cattaneo_06_v0076
+    cattaneo_06_v0076.add_args(g)
     return g
 
 
@@ -234,6 +239,12 @@ def post(a, C, plotdir, figdir, sim, case_tag="hi"):
             cattaneo_06_fig1.fig1_figures(a, C, plotdir, figdir, case_tag)
         else:
             print("  [fig1] %s geometry: the Fig. 1 comparison needs the full bubble, skipped" % geom)
+    if not getattr(a, "no_v0076", True) and case_tag == "hi":
+        if geom == "full":
+            import cattaneo_06_v0076
+            cattaneo_06_v0076.v0076_figures(a, C, plotdir, figdir)
+        else:
+            print("  [v0076] %s geometry: the V0076 video comparison needs the full bubble, skipped" % geom)
     if not getattr(a, "no_ed3", True):
         if geom == "full":
             import cattaneo_06_ed3

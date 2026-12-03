@@ -7,7 +7,8 @@ Outputs (<figdir>/<stem>..., one set per interface level, eta = 0.5 and eta = 0.
   _fig1          4 x 6 frames: experiment 3.5 .. 6.0 us, the simulation at the same times, experiment
                  9.5 .. 12.0 us, the simulation at those times.  Every frame is 20 um x 20 um at the same scale
                  (10 um scale bars), the substrate at the bottom as in the experiment.  The simulated bubble is the
-                 shaded eta isosurface (orange 0.5 / blue 0.35, as the GIFs) seen side-on like the microscope:
+                 shaded eta isosurface (orange 0.5 / blue 0.35, as the GIFs), semi-transparent (F1 surface_alpha)
+                 so a jet inside the bubble shows through, seen side-on like the microscope:
                  orthographic, level with the bubble, 45 deg between x and y (cattaneo_06_gif GIF side_elev /
                  side_azim), the substrate drawn as a grey band at its height below the bubble.
   _fig1_overlay  2 x 6: the experimental frames with the outline (silhouette) of the same projected isosurface
@@ -37,7 +38,11 @@ FIG1 = os.path.join(_HERE, "cattaneo2025_fig1cd.npz")
 F1 = dict(width=6.5, label_w=0.30, gap=0.035, group_gap=0.12, title_h=0.26, legend_h=0.22, bottom=0.04,
           outline="#D62728", outline_lw=1.3, sil_res=0.02,          # silhouette raster [um]
           bg="white", tdx=0.6, tdy=0.6,                              # time label inset [um]
-          overlay_rot=-45.0)          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
+          overlay_rot=-45.0,
+          # Num. tiles: the shaded isosurface is drawn semi-transparent (every triangle, back faces included, far to
+          # near) so structure inside the bubble (the re-entrant jet) shows through as darker, more-layered regions;
+          # the silhouette is redrawn as a thin dark line so the outline stays crisp.  1 = opaque (old look).
+          surface_alpha=0.45, surface_edge="0.15", surface_edge_lw=0.5, surface_dpi=300)          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
 
 
 
@@ -218,15 +223,11 @@ def _num_tile(ax, E, k, fr, lv, color, S, bar):
         d = fr["lv"][lv]
         sh = _shift(E, k, fr, lv)
         zw = -fr["wall"] * 1e6 + sh[1]                          # substrate (flipped: below the bubble)
+        band = lambda a2: a2.axhspan(0, zw, color=G.GIF["wall_color"], lw=0, zorder=1) if zw > 0 else None
         if zw > 0:
-            ax.axhspan(0, zw, color=G.GIF["wall_color"], lw=0, zorder=1)
+            band(ax)
             ax.axhline(zw, color=G.GIF["wall_edge"], lw=1.4, zorder=2)
-        o = np.argsort(d["depth"])                              # painter: far first
-        base = np.array(to_rgb(color))
-        fc = np.clip(base[None, :] * (0.30 + 0.70 * d["lam"][o])[:, None] + 0.35 * d["spec"][o][:, None], 0, 1)
-        pc = PolyCollection(d["XY"][o] + sh, facecolors=fc, edgecolors=fc, linewidths=0.12, zorder=3)
-        pc.set_rasterized(True)
-        ax.add_collection(pc)
+        draw_surface(ax, d, color, sh, bg=band)
     else:
         ax.set_facecolor("0.93")
         ax.text(size / 2, size / 2, "past the end\nof the run" if fr is None else "no surface",
@@ -235,6 +236,55 @@ def _num_tile(ax, E, k, fr, lv, color, S, bar):
             fontsize=S["label_size"], zorder=8)
     if bar:
         _scale_bar(ax, size, "black", S)
+
+
+def _composite(ax, draw_fn, dpi):
+    """Draw draw_fn(ax_off) on an off-screen Agg canvas with ax's limits and size and put the result into ax as one
+    opaque RGB image (zorder 0.5): transparency flattened, so it survives EPS (PostScript has no alpha)."""
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    fig = ax.figure
+    bb = ax.get_position()
+    xl, yl = ax.get_xlim(), ax.get_ylim()
+    f2 = Figure(figsize=(bb.width * fig.get_figwidth(), bb.height * fig.get_figheight()), dpi=dpi)
+    FigureCanvasAgg(f2)
+    a2 = f2.add_axes([0, 0, 1, 1])
+    a2.set_axis_off()
+    draw_fn(a2)
+    a2.set_xlim(xl); a2.set_ylim(yl)
+    f2.canvas.draw()
+    img = np.asarray(f2.canvas.buffer_rgba())[..., :3].copy()
+    ax.imshow(img, extent=(xl[0], xl[1], yl[0], yl[1]), origin="upper", interpolation="bilinear", zorder=0.5)
+    ax.set_xlim(xl); ax.set_ylim(yl)
+
+
+def draw_surface(ax, d, color, sh, alpha=None, bg=None):
+    """Shaded projected isosurface d (XY, depth, lam/spec or fc, segs) shifted by sh, painter order far -> near.
+    alpha < 1 (default F1 surface_alpha): semi-transparent, composited with the tile background bg(ax) (white if None)
+    into one opaque image (EPS-safe), and the silhouette outlined as vector lines."""
+    a = F1["surface_alpha"] if alpha is None else alpha
+    o = np.argsort(d["depth"])                              # painter: far first
+    if d.get("fc") is not None:                             # colours taken over from a rendered frame
+        fc = np.asarray(d["fc"], float)[o]
+    else:
+        base = np.array(to_rgb(color))
+        fc = np.clip(base[None, :] * (0.30 + 0.70 * d["lam"][o])[:, None] + 0.35 * d["spec"][o][:, None], 0, 1)
+    if a >= 1.0:
+        pc = PolyCollection(d["XY"][o] + sh, facecolors=fc, edgecolors=fc, linewidths=0.12, zorder=3)
+        pc.set_rasterized(True)
+        ax.add_collection(pc)
+        return
+
+    def paint(a2):
+        a2.set_facecolor("white")
+        a2.add_patch(matplotlib.patches.Rectangle((0, 0), 1, 1, transform=a2.transAxes, color="white", zorder=-1))
+        if bg is not None:
+            bg(a2)
+        a2.add_collection(PolyCollection(d["XY"][o] + sh, facecolors=np.c_[fc, np.full(len(fc), a)],
+                                         edgecolors="none", linewidths=0.0, zorder=3))
+    _composite(ax, paint, F1["surface_dpi"])
+    for sg in d.get("segs", []):
+        ax.plot(sg[:, 0] + sh[0], sg[:, 1] + sh[1], "-", color=F1["surface_edge"], lw=F1["surface_edge_lw"], zorder=4)
 
 
 def _layout(nrows):
@@ -284,7 +334,8 @@ def fig_compare(E, frames, lv, color, title, out_stem, S, formats):
         fig.text((x0 - 0.06) / W, (y + tw / 2) / H, who, rotation=90, ha="right", va="center", fontsize=S["label_size"])
     # legend line under the title: what the simulated frames show
     from matplotlib.patches import Patch
-    h = [Patch(facecolor=color, edgecolor="none", label=r"Num. $\eta$ = %g Isosurface" % lv),
+    fcl = 1.0 - min(F1["surface_alpha"], 1.0) * (1.0 - np.array(to_rgb(color)))   # the tint over white (EPS-safe)
+    h = [Patch(facecolor=fcl, edgecolor=F1["surface_edge"], lw=0.5, label=r"Num. $\eta$ = %g Isosurface" % lv),
          Patch(facecolor=G.GIF["wall_color"], edgecolor=G.GIF["wall_edge"], lw=0.8, label="Substrate")]
     fig.legend(handles=h, loc="center", bbox_to_anchor=(0.5 + 0.5 * x0 / W, 1 - (F1["title_h"] + F1["legend_h"] / 2) / H),
                ncol=2, frameon=False, fontsize=S["legend_size"], handlelength=1.4, **{k: v for k, v in cc.LEG.items() if k != "handlelength"})
@@ -325,14 +376,14 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats):
 # =========================================================================================== #
 #  Driver
 # =========================================================================================== #
-def fig1_figures(a, C, plotdir, figdir, case_tag, plotfiles=None):
+def fig1_figures(a, C, plotdir, figdir, case_tag, plotfiles=None, frames=None):
     """a: argparse namespace (exp_shift, sim_shift, time, nproc, stem, formats).  plotfiles: list of 12 plotfiles
     to use in place of the time lookup (tests)."""
     E = load_fig1(case_tag)
     S = dict(cc.FIG)
     _apply_rc(S)
     toff = (-a.exp_shift if getattr(a, "time", "paper") == "paper" else -cc.EXP_SHIFT_US) + a.sim_shift
-    if plotfiles is None:
+    if frames is None and plotfiles is None:
         fs = cc._plotfiles(plotdir)
         tp = np.array([G.plotfile_time(pf) for pf in fs]) * 1e6
         dtp = np.median(np.diff(tp)) if len(tp) > 1 else 0.05
@@ -346,10 +397,11 @@ def fig1_figures(a, C, plotdir, figdir, case_tag, plotfiles=None):
                                                               if ok else "no plotfile (run ends at %.3f us)" % (tp.max() if len(tp) else 0)))
     levels = tuple(G.GIF["iso_levels"])
     half = 8.0e-6                                             # surface box: 20 um frames, bubble well inside
-    todo = sorted({pf for pf in plotfiles if pf is not None})
-    got = dict(zip(todo, _pool_map(_side_frame, [(pf, half, G.GIF["side_azim"], levels, F1["sil_res"]) for pf in todo],
-                                   max(1, a.nproc)))) if todo else {}
-    frames = [got.get(pf) if pf is not None else None for pf in plotfiles]
+    if frames is None:
+        todo = sorted({pf for pf in plotfiles if pf is not None})
+        got = dict(zip(todo, _pool_map(_side_frame, [(pf, half, G.GIF["side_azim"], levels, F1["sil_res"]) for pf in todo],
+                                       max(1, a.nproc)))) if todo else {}
+        frames = [got.get(pf) if pf is not None else None for pf in plotfiles]
     formats = a.formats.split(",") if getattr(a, "formats", None) else list(cc.FIG["formats"])
     title = cc.paper_title(C)
     outs = []
