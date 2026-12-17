@@ -1,0 +1,130 @@
+# ============================================================================
+# FlowElasticSolid / D1-c  bubble growth in liver: damaged extent at R_max  [2026-12-16]
+#
+# Spherical (3D RADIAL slab) gas bubble, R0 = 10 um, p_gas(0) = 200 bar, in liver-like tissue
+# (G 1.8 kPa, eps_ult 0.38; Mancia et al. 2019 PMB Table 1) at 1 bar.  The bubble grows to
+# R_max ~ 7 R0.  Tissue fails where the Hencky von Mises strain reaches eps_ult (elastic.damage).
+# Reference (Mancia 2019 Eqs. 7, 8, 10, 11; incompressible kinematics, R0 << R_max):
+#   r0^3 = r^3 - R^3 + R0^3,  eps(r) = 2 ln(r/r0),  x_D/R_max = [exp(3 eps/2) - 1]^(-1/3)  (x_D: undeformed radius)
+#   with finite R0:  x_D^3 = (R_max^3 - R0^3)/(exp(3 eps/2) - 1),  deformed  r_D^3 = x_D^3 + R_max^3 - R0^3.
+# Check: python3 reference/tissue_damage_bubble.py <run dir>
+# ============================================================================
+alamo.program = hydro2
+plot_file = ./output_TissueDamage_BubbleGrowth_Slab3D
+
+amr.plot_int        = -1
+amr.plot_dt         = 2.5e-7
+amr.max_grid_size   = 200
+amr.blocking_factor = 2
+amr.max_level       = 0
+amr.n_cell          = 400 2 2          # dx = 1 um, R0/dx = 10
+nghost = 4
+
+timestep                = 1.0e-10
+dynamictimestep.on      = 1
+dynamictimestep.verbose = 0
+dynamictimestep.max     = 1.0e-9
+dynamictimestep.min     = 1.0e-14
+cfl                     = 0.4
+
+geometry.prob_lo     = 0.0 0.0 0.0
+geometry.prob_hi     = 4.0e-4 2.0e-6 2.0e-6
+geometry.is_periodic = 0 0 0
+stop_time            = 9.0e-6
+
+Riemann_Solver.type = hllc_elastic
+Limiter.type        = minmod
+integration.type    = RungeKutta
+integration.rk.type = 3
+
+# tissue = phase 0 (eta = 1), gas = phase 1
+elastic.on      = 1
+elastic.mu0     = 1800.0
+elastic.rhoref0 = 1060.0
+elastic.damage.on      = 1
+elastic.damage.strain0 = 0.38
+
+eta.ic.type = expression
+eta.ic.expression.constant.epsilon = 1.5e-6
+eta.ic.expression.constant.R0      = 1.0e-5
+eta.ic.expression.region0 = "0.5*(1 + tanh((sqrt(x*x + y*y + z*z) - R0)/epsilon))"
+epsilon = eta.ic.expression.constant.epsilon
+
+eos0.gamma = 4.4        # c = 400 m/s at 1060 kg/m^3 (slowed: peak wall Mach ~0.15, cost x1/4; kinematics stay ~incompressible)
+eos0.p0    = 3.85e7
+eos0.cv    = 1781.0
+eos0.cp    = 4186.0
+eos1.gamma = 1.4
+eos1.p0    = 0.0
+eos1.cv    = 714.286
+eos1.cp    = 1000.0
+
+density0.ic.type = expression
+density0.ic.expression.region0 = "1060.0"
+density1.ic.type = expression
+density1.ic.expression.region0 = "230.0"      # ~ air at 200 bar, 300 K
+velocity0.ic.type = expression
+velocity0.ic.expression.region0 = "0.0"
+velocity0.ic.expression.region1 = "0.0"
+velocity0.ic.expression.region2 = "0.0"
+velocity1.ic.type = expression
+velocity1.ic.expression.region0 = "0.0"
+velocity1.ic.expression.region1 = "0.0"
+velocity1.ic.expression.region2 = "0.0"
+pressure0.ic.type = expression
+pressure0.ic.expression.region0 = "1.0e5"
+pressure1.ic.type = expression
+pressure1.ic.expression.region0 = "2.0e7"
+
+mu0   = 0.0
+mu0_b = 0.0
+mu1   = 0.0
+mu1_b = 0.0
+apply_surface_tension = 0
+sigma = 0.0
+pref  = 0.0
+marmottant = 0
+
+nscbc.xhi.type     = outflow
+nscbc.xhi.target_p = 1.0e5
+nscbc.xhi.sigma    = 0.6
+nscbc.xhi.beta     = 0.5
+nscbc.xhi.L_ref    = 4.0e-4
+
+eta.bc.type.xlo = REFLECT_EVEN
+eta.bc.type.xhi = neumann
+eta.bc.type.ylo = REFLECT_EVEN
+eta.bc.type.yhi = RADIAL
+eta.bc.type.zlo = REFLECT_EVEN
+eta.bc.type.zhi = RADIAL
+density.bc.type.xlo = REFLECT_EVEN
+density.bc.type.xhi = nscbc_outflow
+density.bc.type.ylo = REFLECT_EVEN
+density.bc.type.yhi = RADIAL
+density.bc.type.zlo = REFLECT_EVEN
+density.bc.type.zhi = RADIAL
+energy.bc.type.xlo = REFLECT_EVEN
+energy.bc.type.xhi = nscbc_outflow
+energy.bc.type.ylo = REFLECT_EVEN
+energy.bc.type.yhi = RADIAL
+energy.bc.type.zlo = REFLECT_EVEN
+energy.bc.type.zhi = RADIAL
+momentum.bc.type.xlo = REFLECT_ODD  REFLECT_EVEN REFLECT_EVEN
+momentum.bc.type.xhi = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.ylo = REFLECT_EVEN REFLECT_ODD  REFLECT_EVEN
+momentum.bc.type.yhi = RADIAL RADIAL RADIAL
+momentum.bc.type.zlo = REFLECT_EVEN REFLECT_EVEN REFLECT_ODD
+momentum.bc.type.zhi = RADIAL RADIAL RADIAL
+
+eta_refinement_criterion   = 1.0e+10
+omega_refinement_criterion = 1.0e+10
+p_refinement_criterion     = 1.0e+10
+rho_refinement_criterion   = 1.0e+10
+gradu_refinement_criterion = 1.0e+10
+cutoff = 1.0e-4
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0 0.0
+q.ic.constant.value  = 0.0 0.0
+apply_weight       = 0
+apply_vaporization = 0
+grav               = 0.0

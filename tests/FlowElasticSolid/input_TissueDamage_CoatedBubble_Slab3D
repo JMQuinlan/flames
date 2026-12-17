@@ -1,0 +1,153 @@
+# ============================================================================
+# FlowElasticSolid / D1-b  acoustically driven lipid-coated bubble tears a pre-stretched tissue layer  [2026-12-16]
+#
+# Spherical (3D RADIAL slab) Marmottant-coated gas bubble, R0 = 3 um, driven at 1 MHz through the NSCBC far
+# field (xhi), sits in liver-like tissue (G 1.8 kPa, eps_ult 0.38; Mancia et al. 2019 Table 1).
+# The tissue is PRE-STRETCHED as if the bubble had grown from R_ref to R0 (Mancia 2019 Eq. 7 kinematics):
+#   lam(r) = r / (r^3 - R0^3 + R_ref^3)^(1/3),  F = diag(lam^-2, lam, lam) (r, theta, phi),  eps0(r) = 2 ln lam,
+# with R_ref = R0 exp(-0.95 eps_ult/2): the wall sits at 0.95 eps_ult, so the oscillation trips it.
+# Run with elastic.damage.strain0 raised for the no-tearing control.
+# Check: python3 reference/tissue_damage_layer.py
+# ============================================================================
+alamo.program = hydro2
+plot_file = ./output_TissueDamage_CoatedBubble_Slab3D
+
+amr.plot_int        = -1
+amr.plot_dt         = 1.0e-7
+amr.max_grid_size   = 64
+amr.blocking_factor = 2
+amr.max_level       = 0
+amr.n_cell          = 250 2 2          # dx = 0.3 um, R0/dx = 10
+nghost = 4
+
+timestep                = 1.0e-11
+dynamictimestep.on      = 1
+dynamictimestep.verbose = 0
+dynamictimestep.max     = 1.0e-9
+dynamictimestep.min     = 1.0e-15
+cfl                     = 0.8
+
+geometry.prob_lo     = 0.0 0.0 0.0
+geometry.prob_hi     = 7.5e-5 6.0e-7 6.0e-7
+geometry.is_periodic = 0 0 0
+stop_time            = 3.0e-6
+
+Riemann_Solver.type = hllc_elastic
+Limiter.type        = minmod
+integration.type    = RungeKutta
+integration.rk.type = 3
+
+# tissue = phase 0 (eta = 1), gas = phase 1.  (species tissue|water + NSCBC drive is rejected: Hydro2.cpp Initialize,
+# "species.eos = mixture is not available with the NSCBC boundaries yet")
+elastic.on      = 1
+elastic.rhoref0 = 1060.0
+elastic.mu0 = 1800.0
+elastic.damage.on  = 1
+elastic.damage.strain0 = 0.38
+
+# pre-stretch e = F^-1 = a r^r^ + b (I - r^r^),  a = lam^2, b = 1/lam
+elastic.cobasis.ic.type = expression
+elastic.cobasis.ic.expression.constant.R0 = 3.0e-6
+elastic.cobasis.ic.expression.constant.Rr = 2.5051e-6      # R0 exp(-0.95*0.38/2)
+elastic.cobasis.ic.expression.region0 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*x*x/(x*x+y*y+z*z+1e-30) + (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))"
+elastic.cobasis.ic.expression.region1 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*x*y/(x*x+y*y+z*z+1e-30))"
+elastic.cobasis.ic.expression.region2 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*x*z/(x*x+y*y+z*z+1e-30))"
+elastic.cobasis.ic.expression.region3 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*y*x/(x*x+y*y+z*z+1e-30))"
+elastic.cobasis.ic.expression.region4 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*y*y/(x*x+y*y+z*z+1e-30) + (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))"
+elastic.cobasis.ic.expression.region5 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*y*z/(x*x+y*y+z*z+1e-30))"
+elastic.cobasis.ic.expression.region6 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*z*x/(x*x+y*y+z*z+1e-30))"
+elastic.cobasis.ic.expression.region7 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*z*y/(x*x+y*y+z*z+1e-30))"
+elastic.cobasis.ic.expression.region8 = "(((max(sqrt(x*x+y*y+z*z),R0)/(max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0))^2 - (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))*z*z/(x*x+y*y+z*z+1e-30) + (max(sqrt(x*x+y*y+z*z),R0)^3-R0^3+Rr^3)^(1.0/3.0)/max(sqrt(x*x+y*y+z*z),R0))"
+
+eta.ic.type = expression
+eta.ic.expression.constant.epsilon = 4.5e-7
+eta.ic.expression.constant.R0      = 3.0e-6
+eta.ic.expression.region0 = "0.5*(1 + tanh((sqrt(x*x + y*y + z*z) - R0)/epsilon))"
+epsilon = eta.ic.expression.constant.epsilon
+
+eos0.gamma = 4.4        # c = 400 m/s (slowed, as D1-c; the domain stays << the 0.4 mm wavelength)
+eos0.p0    = 3.85e7
+eos0.cv    = 1781.0
+eos0.cp    = 4186.0
+eos1.gamma = 1.4
+eos1.p0    = 0.0
+eos1.cv    = 714.286
+eos1.cp    = 1000.0
+
+density0.ic.type = expression
+density0.ic.expression.region0 = "1060.0"
+density1.ic.type = expression
+density1.ic.expression.region0 = "1.48"
+velocity0.ic.type = expression
+velocity0.ic.expression.region0 = "0.0"
+velocity0.ic.expression.region1 = "0.0"
+velocity0.ic.expression.region2 = "0.0"
+velocity1.ic.type = expression
+velocity1.ic.expression.region0 = "0.0"
+velocity1.ic.expression.region1 = "0.0"
+velocity1.ic.expression.region2 = "0.0"
+pressure0.ic.type = expression
+pressure0.ic.expression.region0 = "1.0e5"
+pressure1.ic.type = expression
+pressure1.ic.expression.region0 = "1.27467e5"    # p_inf + 2 sigma(R0)/R0, sigma(R0) = 0.0412 N/m
+
+mu0   = 0.01           # tissue viscosity at MHz (Mancia 2019)
+mu0_b = 0.0
+mu1   = 0.0
+mu1_b = 0.0
+apply_surface_tension = 1
+sigma = 0.0728
+pref  = 0.0
+marmottant             = 1
+marmottant.R0          = 3.0e-6
+marmottant.R_buckling  = 2.94e-6   # 0.98 R0 -> sigma(R0) = 0.0412 N/m (Marmottant 2005 chi = 1 N/m)
+marmottant.chi         = 1.0
+marmottant.sigma_break = 0.073
+shell.kappa_s = 0.0                # shell viscosity off (cost); elastic shell only
+shell.mu_s    = 0.0
+
+nscbc.xhi.type     = outflow
+nscbc.xhi.target_p = 1.0e5
+nscbc.xhi.sigma    = 0.6
+nscbc.xhi.beta     = 0.5
+nscbc.xhi.L_ref    = 7.5e-5
+nscbc.xhi.drive_amp   = 1.0e5
+nscbc.xhi.drive_omega = 6.283185307e6
+
+eta.bc.type.xlo = REFLECT_EVEN
+eta.bc.type.xhi = neumann
+eta.bc.type.ylo = REFLECT_EVEN
+eta.bc.type.yhi = RADIAL
+eta.bc.type.zlo = REFLECT_EVEN
+eta.bc.type.zhi = RADIAL
+density.bc.type.xlo = REFLECT_EVEN
+density.bc.type.xhi = nscbc_outflow
+density.bc.type.ylo = REFLECT_EVEN
+density.bc.type.yhi = RADIAL
+density.bc.type.zlo = REFLECT_EVEN
+density.bc.type.zhi = RADIAL
+energy.bc.type.xlo = REFLECT_EVEN
+energy.bc.type.xhi = nscbc_outflow
+energy.bc.type.ylo = REFLECT_EVEN
+energy.bc.type.yhi = RADIAL
+energy.bc.type.zlo = REFLECT_EVEN
+energy.bc.type.zhi = RADIAL
+momentum.bc.type.xlo = REFLECT_ODD  REFLECT_EVEN REFLECT_EVEN
+momentum.bc.type.xhi = nscbc_outflow nscbc_outflow nscbc_outflow
+momentum.bc.type.ylo = REFLECT_EVEN REFLECT_ODD  REFLECT_EVEN
+momentum.bc.type.yhi = RADIAL RADIAL RADIAL
+momentum.bc.type.zlo = REFLECT_EVEN REFLECT_EVEN REFLECT_ODD
+momentum.bc.type.zhi = RADIAL RADIAL RADIAL
+
+eta_refinement_criterion   = 1.0e+10
+omega_refinement_criterion = 1.0e+10
+p_refinement_criterion     = 1.0e+10
+rho_refinement_criterion   = 1.0e+10
+gradu_refinement_criterion = 1.0e+10
+cutoff = 1.0e-4
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0 0.0
+q.ic.constant.value  = 0.0 0.0
+apply_weight       = 0
+apply_vaporization = 0
+grav               = 0.0

@@ -56,7 +56,7 @@ public:
     //     1/rho0 = sum v_i / sum m_i,   mu = sum mu_i v_i / sum v_i,   sigma_y, K_y likewise
     // so that  mu m/rho0 = sum mu_i m_i/rho_ref,i  (the prefactor of the stress) is exact.  Mat is that set of
     // constants for one cell; with no solid species it is the per-phase input and the code is unchanged.
-    struct Mat { Set::Scalar mu[2], rho0[2], sigma_y[2], Ky[2], chi[2], gtn[2]; };
+    struct Mat { Set::Scalar mu[2], rho0[2], sigma_y[2], Ky[2], chi[2], gtn[2], deps[2], dlam[2]; };
     // [2026-10-06] COMPACTION ENERGY AND GTN YIELD FUNCTION (elastic.compaction = 1, default 0 = bit-identical).
     // Favrie & Schmidmayer, CMAME 455 (2026) 118880, Secs. 2 - 3, for ONE solid phase (phase 0, eta = alpha_s) and
     // a fluid (phase 1) in its pores.  The paper's configuration variable lambda^e enters only through
@@ -109,6 +109,46 @@ public:
     static constexpr int SPMAX = 24;
     int          sp_on = 0, sp_ph = 0, sp_c0 = 0, sp_n = 0;
     Set::Scalar  sp_mu[SPMAX] = {}, sp_r0[SPMAX] = {}, sp_sy[SPMAX] = {}, sp_ky[SPMAX] = {};
+    // [2026-12-16] PER-SPECIES KELVIN-VOIGT VISCOSITY (elastic.visc.on = 1, default 0 = unchanged).  Each species of
+    // the elastic.species.mu phase gets its own shear viscosity elastic.visc.mu (e.g. water 1e-3, tissue 1e-2 Pa s).
+    // The phase viscosity of the sub-cycled bulk viscous operator becomes, per cell,
+    //     mu_ph = sum mu_i v_i / sum v_i,   v_i = m_i / rho_ref,i
+    // -- the weighting of the shear modulus in matAt: the species share one strain rate (in parallel), so each is a
+    // Kelvin-Voigt element  sigma_i = 2 G_i dev(eps) + 2 mu_i D  and the stresses add by volume.
+    int          visc_on = 0;
+    Set::Scalar  sp_visc[SPMAX] = {};
+    template <class SP>
+    AMREX_GPU_HOST_DEVICE Set::Scalar phaseVisc(const SP &sp, int i, int j, int k, Set::Scalar mu_ph) const
+    {
+        Set::Scalar sv = 0.0, a = 0.0;
+        for (int s = 0; s < sp_n; ++s)
+        {
+            const Set::Scalar vi = std::max(sp(i, j, k, sp_c0 + s), 0.0) / sp_r0[s];
+            sv += vi; a += vi * sp_visc[s];
+        }
+        return (sv > 1.0e-300) ? a / sv : mu_ph;     // no mass of the phase: its input viscosity
+    }
+    // [2026-12-16] STRAIN-THRESHOLD DAMAGE / TEARING (elastic.damage.on, default 0 = bit-identical).
+    // Mancia et al. 2019 PMB 64:225001 (tissue fails where the Hencky von Mises equivalent strain exceeds the
+    // ultimate true strain) and Movahed et al. 2016 JASA 140:1374 (failed solid -> fluid, G = 0).
+    //   * d in [0,1] is carried as component NEB of the cobasis field and transported like it (and like alpha):
+    //     d_t d + u.grad d = 0, upwinded on u*, MC slope inside the solid.  Irreversible: only DamageUpdate raises d.
+    //   * criterion: G = sum E^b (x) E^b = alpha^(2/3) B^-1 (B = F F^T), so the isochoric Hencky strain is
+    //     dev h = -(1/2) ln Gt;  eps_eq = sqrt(2/3 dev h : dev h);  lambda_max = max eig(Gt)^(-1/2).
+    //     Threshold per phase (strain0/1, stretch0/1) or per species (reference-volume weighted over the
+    //     shear-carrying species/phases, like sigma_y); <= 0: never fails.
+    //   * effect: mu -> (1 - d) mu in stress, energy, elastic sound speed; d = 1 is fluid (no shear coupling).
+    //   * energy: rho E is untouched, so the released W becomes internal energy at the next re-initialisation
+    //     (total energy conserved; damage.energy = 1 instead removes it as fracture work).
+    int          dmg_on = 0, dmg_energy = 0, dmg_verbose = 1;
+    Set::Scalar  dmg_eps[2] = {0.0, 0.0}, dmg_lam[2] = {0.0, 0.0}, dmg_rate = 0.0;
+    Set::Scalar  sp_deps[SPMAX] = {}, sp_dlam[SPMAX] = {};
+    Set::Field<Set::Scalar> damage_mf;        // plot: d, eps_eq, lambda_max
+    Set::Scalar  dmg_released = 0.0;          // cumulative released elastic energy [J (2D: J/m)]
+    long         dmg_cells = 0;               // cumulative number of cell failure events
+    int          NC() const { return NEB + (dmg_on ? 1 : 0); }
+    // [2026-12-16] RADIAL slab (Hydro2 radial_bc): ghost cobasis = a r^r^ + b (I - r^r^) from the axis row
+    int          radial = 0;
     Set::Scalar  fluid_cut = 0.1;         // cells with a solid volume fraction below this are fluid: cobasis reset to isotropic (<= 0: never)
     Set::Scalar  reconstruct_cut = 0.99;  // ... only where the cell and both neighbours have a solid volume fraction above this
     int          objective_shear = 1;     // 1 = shear dissipation of the Riemann solver acts on the symmetric velocity gradient (no drag on rigid rotation)
@@ -170,7 +210,7 @@ public:
     AMREX_GPU_HOST_DEVICE Mat baseMat() const
     {
         Mat M;
-        for (int p = 0; p < 2; ++p) { M.mu[p] = mu[p]; M.rho0[p] = rho0[p]; M.sigma_y[p] = sigma_y[p]; M.Ky[p] = Ky[p]; M.chi[p] = chi[p]; M.gtn[p] = gtn[p]; }
+        for (int p = 0; p < 2; ++p) { M.mu[p] = mu[p]; M.rho0[p] = rho0[p]; M.sigma_y[p] = sigma_y[p]; M.Ky[p] = Ky[p]; M.chi[p] = chi[p]; M.gtn[p] = gtn[p]; M.deps[p] = dmg_eps[p]; M.dlam[p] = dmg_lam[p]; }
         return M;
     }
     // ... of one cell: the phase that carries solid species gets the reference-volume weighted constants
@@ -196,7 +236,82 @@ public:
         M.mu[sp_ph] = a / sv; M.rho0[sp_ph] = sm / sv; M.Ky[sp_ph] = (vs > 1.0e-300) ? c / vs : 0.0;
         M.chi[sp_ph] = e / sv; M.gtn[sp_ph] = h / sv;
         M.sigma_y[sp_ph] = (vs > 1.0e-300 && b / vs < 1.0e299) ? b / vs : 0.0;
+        if (dmg_on)     // [2026-12-16] damage thresholds: averaged over the shear-carrying species (<= 0: never)
+        {
+            Set::Scalar te = 0.0, tl = 0.0;
+            for (int s = 0; s < sp_n; ++s)
+            {
+                if (!(sp_mu[s] > 0.0)) continue;
+                const Set::Scalar vi = std::max(sp(i, j, k, sp_c0 + s), 0.0) / sp_r0[s];
+                te += vi * ((sp_deps[s] > 0.0) ? sp_deps[s] : 1.0e300); tl += vi * ((sp_dlam[s] > 0.0) ? sp_dlam[s] : 1.0e300);
+            }
+            M.deps[sp_ph] = (vs > 1.0e-300 && te / vs < 1.0e299) ? te / vs : 0.0;
+            M.dlam[sp_ph] = (vs > 1.0e-300 && tl / vs < 1.0e299) ? tl / vs : 0.0;
+        }
         return M;
+    }
+    // [2026-12-16] damage of a cell.  Component NEB of the cobasis field carries q = m_s d, m_s = mass of the solid
+    // phase(s) (alpha rho of the phases with mu > 0), so d = q/m_s follows the solid mass: gas crossing the diffuse
+    // interface carries no damage and does not dilute it.  0 with damage off.
+    AMREX_GPU_HOST_DEVICE Set::Scalar smass(Set::Scalar m0v, Set::Scalar m1v) const
+    {
+        return ((mu[0] > 0.0) ? std::max(m0v, 0.0) : 0.0) + ((mu[1] > 0.0) ? std::max(m1v, 0.0) : 0.0);
+    }
+    template <class A>
+    AMREX_GPU_HOST_DEVICE Set::Scalar dAt(const A &eb, int i, int j, int k, Set::Scalar m0v, Set::Scalar m1v) const
+    {
+        if (!dmg_on) return 0.0;
+        const Set::Scalar ms = smass(m0v, m1v);
+        return (ms > 1.0e-300) ? std::min(std::max(eb(i, j, k, NEB) / ms, 0.0), 1.0) : 0.0;
+    }
+    // ... and the material constants with the damaged shear modulus (1 - d) mu (identical to matAt with damage off)
+    template <class SP, class A>
+    AMREX_GPU_HOST_DEVICE Mat matAtD(const SP &sp, const A &eb, int i, int j, int k, Set::Scalar m0v, Set::Scalar m1v) const
+    {
+        Mat M = matAt(sp, i, j, k);
+        if (!dmg_on) return M;
+        const Set::Scalar f = 1.0 - dAt(eb, i, j, k, m0v, m1v);
+        M.mu[0] *= f; M.mu[1] *= f;
+        return M;
+    }
+    // eigenvalues of a symmetric 3x3 matrix (closed form)
+    AMREX_GPU_HOST_DEVICE static void eigSym3(const Set::Scalar A[3][3], Set::Scalar ev[3])
+    {
+        const Set::Scalar p1 = A[0][1] * A[0][1] + A[0][2] * A[0][2] + A[1][2] * A[1][2];
+        const Set::Scalar q = (A[0][0] + A[1][1] + A[2][2]) / 3.0;
+        const Set::Scalar p2 = (A[0][0] - q) * (A[0][0] - q) + (A[1][1] - q) * (A[1][1] - q) + (A[2][2] - q) * (A[2][2] - q) + 2.0 * p1;
+        if (!(p2 > 1.0e-28 * q * q)) { ev[0] = A[0][0]; ev[1] = A[1][1]; ev[2] = A[2][2]; return; }
+        const Set::Scalar p = std::sqrt(p2 / 6.0);
+        Set::Scalar B[3][3];
+        for (int a = 0; a < 3; ++a) for (int c = 0; c < 3; ++c) B[a][c] = (A[a][c] - ((a == c) ? q : 0.0)) / p;
+        const Set::Scalar r = 0.5 * (B[0][0] * (B[1][1] * B[2][2] - B[1][2] * B[2][1]) - B[0][1] * (B[1][0] * B[2][2] - B[1][2] * B[2][0])
+                                     + B[0][2] * (B[1][0] * B[2][1] - B[1][1] * B[2][0]));
+        const Set::Scalar phi = std::acos(std::min(std::max(r, -1.0), 1.0)) / 3.0;
+        ev[0] = q + 2.0 * p * std::cos(phi);
+        ev[2] = q + 2.0 * p * std::cos(phi + 2.0943951023931955);
+        ev[1] = 3.0 * q - ev[0] - ev[2];
+    }
+    // [2026-12-16] isochoric Hencky von Mises equivalent strain and max principal stretch of a cobasis.
+    // G = alpha^(2/3) B^-1, Gt = G/|G|^(1/3) = Bbar^-1:  eig(Bbar) = 1/g_i,  h_i = -(1/2) ln g_i (sum h_i = 0).
+    AMREX_GPU_HOST_DEVICE static void strainMeasure(const Set::Scalar Em[3][3], Set::Scalar &eps, Set::Scalar &lmax)
+    {
+        eps = 0.0; lmax = 1.0;
+        Set::Scalar G[3][3];
+        for (int a = 0; a < 3; ++a)
+            for (int c = 0; c < 3; ++c)
+                G[a][c] = Em[0][a] * Em[0][c] + Em[1][a] * Em[1][c] + Em[2][a] * Em[2][c];
+        const Set::Scalar detE = Em[0][0] * (Em[1][1] * Em[2][2] - Em[1][2] * Em[2][1])
+                               - Em[0][1] * (Em[1][0] * Em[2][2] - Em[1][2] * Em[2][0])
+                               + Em[0][2] * (Em[1][0] * Em[2][1] - Em[1][1] * Em[2][0]);
+        if (!(detE * detE > 1.0e-300)) return;
+        const Set::Scalar s = 1.0 / std::cbrt(detE * detE);
+        for (int a = 0; a < 3; ++a) for (int c = 0; c < 3; ++c) G[a][c] *= s;
+        Set::Scalar g[3]; eigSym3(G, g);
+        Set::Scalar h[3], hm = 0.0;
+        for (int n = 0; n < 3; ++n) { g[n] = std::max(g[n], 1.0e-30); h[n] = -0.5 * std::log(g[n]); hm += h[n] / 3.0; }
+        Set::Scalar q = 0.0;
+        for (int n = 0; n < 3; ++n) { q += (h[n] - hm) * (h[n] - hm); lmax = std::max(lmax, 1.0 / std::sqrt(g[n])); }
+        eps = std::sqrt(2.0 / 3.0 * q);
     }
     // mu-weighted reference volume fraction of solid: sum_k mu_k (alpha_k rho_k) / rho_k0
     AMREX_GPU_HOST_DEVICE static Set::Scalar prefactor(const Mat &M, Set::Scalar m0, Set::Scalar m1)
@@ -304,22 +419,36 @@ public:
             }
         }
 
+        // [2026-12-16] strain-threshold damage (Mancia 2019 / Movahed 2016); see the members above
+        pp_query_default("elastic.damage.on", value.dmg_on, 0);
+        if (value.dmg_on)
+        {
+            pp_query_default("elastic.damage.strain0", value.dmg_eps[0], 0.0);  // ultimate Hencky VM strain of phase 0 (<= 0: never)
+            pp_query_default("elastic.damage.strain1", value.dmg_eps[1], 0.0);  // ... of phase 1
+            pp_query_default("elastic.damage.stretch0", value.dmg_lam[0], 0.0); // max principal (isochoric) stretch of phase 0 (<= 0: unused)
+            pp_query_default("elastic.damage.stretch1", value.dmg_lam[1], 0.0); // ... of phase 1
+            pp_query_default("elastic.damage.rate", value.dmg_rate, 0.0);       // softening rate [1/s] once the threshold is exceeded; 0 = sharp (d -> 1 at once)
+            pp_query_default("elastic.damage.energy", value.dmg_energy, 0);     // 0 = released W -> internal energy (conservative); 1 = removed from rho E
+            pp_query_default("elastic.damage.verbose", value.dmg_verbose, 1);   // 1 = report failures and released energy each step that has any
+        }
         // cobasis BC: zero-gradient on physical boundaries, periodic where the domain is
         // (BC::Constant does not look at the geometry, so say so explicitly)
         amrex::Vector<int> is_per(AMREX_SPACEDIM, 0);
         { amrex::ParmParse ppg("geometry"); ppg.queryarr("is_periodic", is_per, 0, AMREX_SPACEDIM); }
         amrex::Vector<std::string> el_bstr;
         for (int d = 0; d < AMREX_SPACEDIM; ++d) el_bstr.push_back(is_per[d] ? "periodic" : "neumann");
-        amrex::Vector<amrex::Real> el_z(NEB, 0.0);
-        value.bc = new BC::Constant(NEB, el_bstr, el_bstr, AMREX_D_DECL(el_z, el_z, el_z), AMREX_D_DECL(el_z, el_z, el_z));
+        amrex::Vector<amrex::Real> el_z(value.NC(), 0.0);
+        value.bc = new BC::Constant(value.NC(), el_bstr, el_bstr, AMREX_D_DECL(el_z, el_z, el_z), AMREX_D_DECL(el_z, el_z, el_z));
     }
-    static std::vector<std::string> cobasisNames()
+    std::vector<std::string> cobasisNames() const
     {
 #if AMREX_SPACEDIM == 2
-        return { "1x", "1y", "2x", "2y", "3z" };
+        std::vector<std::string> n = { "1x", "1y", "2x", "2y", "3z" };
 #else
-        return { "1x", "1y", "1z", "2x", "2y", "2z", "3x", "3y", "3z" };
+        std::vector<std::string> n = { "1x", "1y", "1z", "2x", "2y", "2z", "3x", "3y", "3z" };
 #endif
+        if (dmg_on) n.push_back("_d");
+        return n;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -331,6 +460,98 @@ public:
         bc->define(geom);
         ebasis_mf[lev]->FillBoundary(geom.periodicity());
         bc->FillBoundary(*ebasis_mf[lev], 0, ebasis_mf[lev]->nComp(), time, 0);
+        if (radial) RadialFill(lev, geom);
+    }
+    // [2026-12-16] RADIAL slab (cylindrical in 2D, spherical in 3D about the origin; see Hydro2 RadialGhostFill):
+    // every ghost outside the domain except beyond xhi gets the radially symmetric cobasis of the axis row,
+    //   E = a r^ (x) r^ + b (I - r^ (x) r^)   (2D: in-plane a r^r^ + b t^t^, E_zz = c),  d(r) likewise,
+    // a = r^.E.r^, b = hoop component, sampled at the ghost radius (linear in x, even through the centre).
+    // A Neumann cobasis there drops the shear stress S_xy ~ (S_rr - S_tt) y/r that carries the hoop force.
+    // Level 0 only (the elastic solid is single-level).
+    void RadialFill(int lev, const amrex::Geometry &geom)
+    {
+        const amrex::Box dom = geom.Domain();
+        const Set::Scalar *DX = geom.CellSize();
+        const int ilo = dom.smallEnd(0), ihi = dom.bigEnd(0), nx = dom.length(0), jax = dom.smallEnd(1);
+        const int kax = (AMREX_SPACEDIM == 3) ? dom.smallEnd(2) : 0;
+        const Set::Scalar y0 = 0.5 * DX[1], z0 = (AMREX_SPACEDIM == 3) ? 0.5 * DX[2] : 0.0;
+        const int nq = 4;
+        std::vector<Set::Scalar> prof((size_t)nx * nq, 0.0), w((size_t)nx, 0.0);
+        amrex::MultiFab &mf = *ebasis_mf[lev];
+        for (amrex::MFIter mfi(mf, false); mfi.isValid(); ++mfi)
+        {
+            const amrex::Box &vb = mfi.validbox();
+            if (jax < vb.smallEnd(1) || jax > vb.bigEnd(1)) continue;
+#if AMREX_SPACEDIM == 3
+            if (kax < vb.smallEnd(2) || kax > vb.bigEnd(2)) continue;
+#endif
+            auto a = mf.const_array(mfi);
+            for (int i = vb.smallEnd(0); i <= vb.bigEnd(0); ++i)
+            {
+                const int ii = i - ilo;
+                const Set::Scalar x = (ii + 0.5) * DX[0], r = std::sqrt(x * x + y0 * y0 + z0 * z0);
+                const Set::Scalar n[3] = { x / r, y0 / r, z0 / r };
+                Set::Scalar Em[3][3]; load(a, i, jax, kax, Em);
+                Set::Scalar ar = 0.0;
+                for (int b = 0; b < 3; ++b) for (int c = 0; c < 3; ++c) ar += n[b] * Em[b][c] * n[c];
+#if AMREX_SPACEDIM == 2
+                const Set::Scalar t[2] = { -n[1], n[0] };
+                Set::Scalar bt = 0.0;
+                for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) bt += t[b] * Em[b][c] * t[c];
+                const Set::Scalar cz = Em[2][2];
+#else
+                const Set::Scalar bt = 0.5 * (Em[0][0] + Em[1][1] + Em[2][2] - ar), cz = 0.0;
+#endif
+                prof[(size_t)ii * nq + 0] += ar; prof[(size_t)ii * nq + 1] += bt; prof[(size_t)ii * nq + 2] += cz;
+                prof[(size_t)ii * nq + 3] += dmg_on ? a(i, jax, kax, NEB) : 0.0;
+                w[ii] += 1.0;
+            }
+        }
+        amrex::ParallelDescriptor::ReduceRealSum(prof.data(), (int)prof.size());
+        amrex::ParallelDescriptor::ReduceRealSum(w.data(), (int)w.size());
+        for (int ii = 0; ii < nx; ++ii) if (w[ii] > 0.0) for (int q = 0; q < nq; ++q) prof[(size_t)ii * nq + q] /= w[ii];
+        const Set::Scalar off2 = y0 * y0 + z0 * z0;
+        auto sample = [&](int q, Set::Scalar r) -> Set::Scalar {
+            const Set::Scalar s = std::sqrt(std::max(r * r - off2, 0.0)) / DX[0] - 0.5;
+            const int i0 = (int)std::floor(s); const Set::Scalar t = s - i0;
+            auto at = [&](int i) { if (i < 0) i = -1 - i; if (i > nx - 1) i = nx - 1; return prof[(size_t)i * nq + q]; };
+            return (1.0 - t) * at(i0) + t * at(i0 + 1);
+        };
+        const int jlo = dom.smallEnd(1), jhi = dom.bigEnd(1);
+#if AMREX_SPACEDIM == 3
+        const int klo = dom.smallEnd(2), khi = dom.bigEnd(2);
+#endif
+        const int dmg = dmg_on;
+        for (amrex::MFIter mfi(mf, false); mfi.isValid(); ++mfi)
+        {
+            auto a = mf.array(mfi);
+            amrex::LoopOnCpu(mf[mfi].box(), [&](int i, int j, int k) {
+                if (i > ihi) return;
+                bool out = (i < ilo) || (j < jlo) || (j > jhi);
+#if AMREX_SPACEDIM == 3
+                out = out || (k < klo) || (k > khi);
+#endif
+                if (!out) return;
+                const Set::Scalar x = (i - ilo + 0.5) * DX[0], y = (j - jlo + 0.5) * DX[1];
+#if AMREX_SPACEDIM == 3
+                const Set::Scalar z = (k - klo + 0.5) * DX[2];
+#else
+                const Set::Scalar z = 0.0;
+#endif
+                const Set::Scalar r = std::max(std::sqrt(x * x + y * y + z * z), 1.0e-300);
+                const Set::Scalar n[3] = { x / r, y / r, z / r };
+                const Set::Scalar ar = sample(0, r), bt = sample(1, r);
+                Set::Scalar Em[3][3];
+                for (int b = 0; b < 3; ++b) for (int c = 0; c < 3; ++c) Em[b][c] = (ar - bt) * n[b] * n[c] + ((b == c) ? bt : 0.0);
+#if AMREX_SPACEDIM == 2
+                a(i, j, k, 0) = Em[0][0]; a(i, j, k, 1) = Em[0][1]; a(i, j, k, 2) = Em[1][0]; a(i, j, k, 3) = Em[1][1];
+                a(i, j, k, 4) = sample(2, r);
+#else
+                for (int b = 0; b < 3; ++b) for (int c = 0; c < 3; ++c) a(i, j, k, 3 * b + c) = Em[b][c];
+#endif
+                if (dmg) a(i, j, k, NEB) = sample(3, r);
+            });
+        }
     }
     // Unstrained cobasis: E^b = (sum_solid alpha_s rho_s / rho_s0)^(1/3) e_b, i.e. an isotropic
     // <G> with rho_s0 |<G>|^(1/2) = alpha_s rho_s (Favrie 2009 eq. 22).  Only
@@ -370,8 +591,9 @@ public:
                 for (int b = 0; b < 3; ++b) eb(i, j, k, comp(b, b)) = lam;
             });
         }
+        if (dmg_on) { ebasis_mf[lev]->setVal(0.0, NEB, 1, ebasis_mf[lev]->nGrow()); damage_mf[lev]->setVal(0.0); }   // [2026-12-16] intact at t = 0
         FillGhosts(lev, geom, 0.0);
-        amrex::MultiFab::Copy(*ebasis_old_mf[lev], *ebasis_mf[lev], 0, 0, NEB, ebasis_mf[lev]->nGrow());
+        amrex::MultiFab::Copy(*ebasis_old_mf[lev], *ebasis_mf[lev], 0, 0, NC(), ebasis_mf[lev]->nGrow());
         // A pre-strained solid stores elastic energy: rho E (set in Mix from p and u) must carry it.
         if (have_ic)
             for (amrex::MFIter mfi(*ebasis_mf[lev], false); mfi.isValid(); ++mfi)
@@ -442,7 +664,7 @@ public:
             const bool do_comp = comp_on && cf_mf;
             amrex::ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) {
                 pd(i, j, k, 0) = 0.0; pd(i, j, k, 1) = 0.0;
-                const Mat M = matAt(sp, i, j, k);
+                const Mat M = matAtD(sp, eb, i, j, k, m0(i, j, k), m1(i, j, k));
                 const Set::Scalar v0 = (M.mu[0] > 0.0) ? std::max(m0(i, j, k), 0.0) / M.rho0[0] : 0.0;      // reference volume fractions
                 const Set::Scalar v1 = (M.mu[1] > 0.0) ? std::max(m1(i, j, k), 0.0) / M.rho0[1] : 0.0;
                 const Set::Scalar vs = v0 + v1;
@@ -587,6 +809,76 @@ public:
         }
     }
 
+    // [2026-12-16] DAMAGE UPDATE (elastic.damage.on), operator split, once per step after the flow update (before the
+    // plastic relaxation).  Per cell holding solid (solid fraction >= fluid_cut): d is clipped to [0,1], the isochoric
+    // Hencky von Mises strain eps_eq and the max principal stretch lambda_max are computed from the cobasis, and where
+    // eps_eq >= strain or lambda_max >= stretch (reference-volume weighted thresholds) d jumps to 1 (damage.rate > 0:
+    // d += rate dt).  Released elastic energy W(d_old) - W(d_new): kept in rho E (-> internal energy at the next
+    // re-initialisation, total energy conserved; dp ~ (gamma - 1) W) or, damage.energy = 1, removed from rho E.
+    // [2026-12-16] Failed cells keep their cobasis (a reset option lagged the front 5.6 % on D1-c and was removed).  Plot: damage_d, _eps, _lmax.
+    void DamageUpdate(int lev, Set::Scalar dt, const amrex::Geometry &geom, const amrex::MultiFab &eta_mf, const amrex::MultiFab &m0_mf,
+                      const amrex::MultiFab &m1_mf, const amrex::MultiFab *sp_mf, amrex::MultiFab &E_mf, Set::Scalar time)
+    {
+        if (!dmg_on) return;
+        const Set::Scalar *DX = geom.CellSize();
+        Set::Scalar dvol = 1.0;
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) dvol *= DX[d];
+        Set::Scalar rel_sum = 0.0, rel_max = 0.0, eps_max = 0.0;
+        long nflip = 0;
+        for (amrex::MFIter mfi(*ebasis_mf[lev], false); mfi.isValid(); ++mfi)
+        {
+            auto eb = ebasis_mf[lev]->array(mfi); auto dg = damage_mf[lev]->array(mfi); auto E = E_mf.array(mfi);
+            auto et = eta_mf.const_array(mfi); auto m0 = m0_mf.const_array(mfi); auto m1 = m1_mf.const_array(mfi);
+            amrex::Array4<const Set::Scalar> sp; if (sp_mf) sp = sp_mf->const_array(mfi);
+            amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) {
+                const Set::Scalar ms = smass(m0(i, j, k), m1(i, j, k));
+                eb(i, j, k, NEB) = std::min(std::max(eb(i, j, k, NEB), 0.0), ms);        // 0 <= d <= 1
+                const Set::Scalar d0 = dAt(eb, i, j, k, m0(i, j, k), m1(i, j, k));
+                dg(i, j, k, 0) = d0; dg(i, j, k, 1) = 0.0; dg(i, j, k, 2) = 1.0;
+                const Mat M = matAt(sp, i, j, k);
+                const Set::Scalar v0 = (M.mu[0] > 0.0) ? std::max(m0(i, j, k), 0.0) / M.rho0[0] : 0.0;
+                const Set::Scalar v1 = (M.mu[1] > 0.0) ? std::max(m1(i, j, k), 0.0) / M.rho0[1] : 0.0;
+                const Set::Scalar vs = v0 + v1;
+                if (!(vs > 1.0e-12)) return;
+                const Set::Scalar a0 = std::min(std::max(et(i, j, k), 0.0), 1.0);
+                if (fluid_cut > 0.0 && solidfrac(a0) < fluid_cut) return;
+                Set::Scalar Em[3][3], eps, lmax;
+                load(eb, i, j, k, Em);
+                strainMeasure(Em, eps, lmax);
+                dg(i, j, k, 1) = eps; dg(i, j, k, 2) = lmax;
+                eps_max = std::max(eps_max, eps);
+                if (d0 >= 1.0) return;
+                auto thr = [&](const Set::Scalar t[2]) {
+                    const Set::Scalar s = v0 * ((t[0] > 0.0) ? t[0] : 1.0e300) + v1 * ((t[1] > 0.0) ? t[1] : 1.0e300);
+                    return s / vs;
+                };
+                const Set::Scalar te = thr(M.deps), tl = thr(M.dlam);
+                const bool hit = (te < 1.0e299 && eps >= te) || (tl < 1.0e299 && lmax >= tl);
+                if (!hit) return;
+                const Set::Scalar d1 = (dmg_rate > 0.0) ? std::min(1.0, d0 + dmg_rate * dt) : 1.0;
+                Set::Scalar S[3][3], W0, W1;
+                Mat Md = M; Md.mu[0] *= (1.0 - d0); Md.mu[1] *= (1.0 - d0);
+                stress(Md, Em, m0(i, j, k), m1(i, j, k), S, W0);
+                Md = M; Md.mu[0] *= (1.0 - d1); Md.mu[1] *= (1.0 - d1);
+                stress(Md, Em, m0(i, j, k), m1(i, j, k), S, W1);
+                eb(i, j, k, NEB) = d1 * ms; dg(i, j, k, 0) = d1;
+                const Set::Scalar rel = W0 - W1;
+                if (dmg_energy) E(i, j, k) -= rel;
+                if (d1 >= 1.0) ++nflip;                       // failure events (d reaches 1)
+                rel_sum += rel * dvol; rel_max = std::max(rel_max, rel);
+            });
+        }
+        amrex::ParallelDescriptor::ReduceRealSum(rel_sum);
+        amrex::ParallelDescriptor::ReduceRealMax(rel_max);
+        amrex::ParallelDescriptor::ReduceRealMax(eps_max);
+        amrex::ParallelDescriptor::ReduceLongSum(nflip);
+        dmg_released += rel_sum; dmg_cells += nflip;
+        if (dmg_verbose && (nflip > 0 || (dmg_rate > 0.0 && rel_sum > 0.0)))
+            Util::Message(INFO, "elastic.damage t = ", time + dt, ": ", nflip, " cells failed (total ", dmg_cells, "), released W ",
+                          rel_sum, " (max ", rel_max, " J/m^3, cumulative ", dmg_released, "), eps_eq max ", eps_max,
+                          (dmg_energy ? " [removed from rho E]" : " [-> internal energy]"));
+    }
+
     // ---------------------------------------------------------------------------------------
     // Per-cell / per-face kernels, called inside Hydro2's loops.
     // ---------------------------------------------------------------------------------------
@@ -596,7 +888,7 @@ public:
     {
         Set::Scalar Em[3][3], S[3][3], W;
         load(eb, i, j, k, Em);
-        stress(matAt(sp, i, j, k), Em, m0, m1, S, W);
+        stress(matAtD(sp, eb, i, j, k, m0, m1), Em, m0, m1, S, W);
         return W;
     }
     // ... plus the compaction energy (as = solid volume fraction, aref = cfun); equal to the above with compaction off
@@ -638,6 +930,18 @@ public:
             Ef[n] += 0.5 * sd * mc(eb(ci, cj, ck, n) - eb(ci - a, cj - b, ck - c, n),
                                    eb(ci + a, cj + b, ck + c, n) - eb(ci, cj, ck, n));
     }
+    // [2026-12-16] damage at a face: MC-limited linear inside the solid (same gating as faceCobasis), else the cell value
+    template <class A, class B, class C>
+    AMREX_GPU_HOST_DEVICE Set::Scalar faceDamage(const A &eb, const B &eta, const C &m0, const C &m1, int ci, int cj, int ck, int dir, int sd) const
+    {
+        auto dc = [&](int x, int y, int z) { return dAt(eb, x, y, z, m0(x, y, z), m1(x, y, z)); };
+        const Set::Scalar d0 = dc(ci, cj, ck);
+        if (!reconstruct) return d0;
+        const int a = (dir == 0), b = (dir == 1), c = (dir == 2);
+        if (!(isSolid(eta, ci, cj, ck, reconstruct_cut) && isSolid(eta, ci - a, cj - b, ck - c, reconstruct_cut)
+              && isSolid(eta, ci + a, cj + b, ck + c, reconstruct_cut))) return d0;
+        return std::min(std::max(d0 + 0.5 * sd * mc(d0 - dc(ci - a, cj - b, ck - c), dc(ci + a, cj + b, ck + c) - d0), 0.0), 1.0);
+    }
     // Solid part of the Riemann state on one side of a face: stress from the face cobasis,
     // elastic sound-speed term, solid flag.
     template <class A, class B, class C, class SP, class CF>
@@ -647,7 +951,7 @@ public:
         Set::Scalar Em[3][3], S[3][3], W, Ef[NEB];
         faceCobasis(eb, eta, ci, cj, ck, dir, sd, Ef);
         emFrom(Ef, Em);
-        const Mat M = matAt(sp, ci, cj, ck);
+        const Mat M = matAtD(sp, eb, ci, cj, ck, m0(ci, cj, ck), m1(ci, cj, ck));
         stress(M, Em, m0(ci, cj, ck), m1(ci, cj, ck), S, W);
         const int t1 = (dir + 1) % AMREX_SPACEDIM;
         st.S_nn = S[dir][dir];
@@ -659,6 +963,11 @@ public:
         if (comp_on) st.S_nn -= a0 * compaction(M, a0, m0(ci, cj, ck), cf(ci, cj, ck)).Pc;      // true -alpha_s p_s (see struct Comp)
         st.c2_el = c2(M, a0, m0(ci, cj, ck) + m1(ci, cj, ck));
         st.solid = (solidfrac(a0) > solid_cut) ? 1 : 0;
+        // [2026-12-16] elastic.visc.on: a cell whose species carry no shear modulus (e.g. water in a tissue phase) is
+        // fluid for the Riemann shear coupling too -- else it gets the upwind shear dissipation ~ rho c dx / 2
+        if (visc_on && sp_on)
+            st.solid = (((M.mu[0] > 0.0) ? a0 : 0.0) + ((M.mu[1] > 0.0) ? 1.0 - a0 : 0.0) > solid_cut) ? 1 : 0;
+        if (dmg_on && dAt(eb, ci, cj, ck, m0(ci, cj, ck), m1(ci, cj, ck)) >= 1.0 - 1.0e-12) st.solid = 0;      // [2026-12-16] failed tissue is a fluid: no shear coupling
     }
     // OBJECTIVE SHEAR DISSIPATION input for hllc_elastic (State::dvt): dx_n d(u_n)/d(x_t) at the
     // face = mean over the two cells of the transverse difference of the normal velocity, taken
@@ -728,9 +1037,23 @@ public:
                     src += eb(i, j, k, comp(b, kk)) * dv[c][kk];
                 rhs(i, j, k, comp(b, c)) -= src;
             }
+        if (dmg_on)     // [2026-12-16] damage row  d_t (m_s d) + div(F_ms d_face) = 0 with the Riemann solid-mass flux F_ms
+        {               // (d upwinded on u*): a uniform d is kept exactly, d follows the solid mass
+            Set::Scalar ad = 0.0;
+            for (int d = 0; d < AMREX_SPACEDIM; ++d)
+            {
+                const int di = (d == 0), dj = (d == 1), dk = (d == 2);
+                const Set::Scalar dhi = (Fh[d]->u_interface > 0.0) ? faceDamage(eb, eta, m0, m1, i, j, k, d, +1) : faceDamage(eb, eta, m0, m1, i + di, j + dj, k + dk, d, -1);
+                const Set::Scalar dlo = (Fl[d]->u_interface > 0.0) ? faceDamage(eb, eta, m0, m1, i - di, j - dj, k - dk, d, +1) : faceDamage(eb, eta, m0, m1, i, j, k, d, -1);
+                const Set::Scalar fh = ((mu[0] > 0.0) ? Fh[d]->mass0 : 0.0) + ((mu[1] > 0.0) ? Fh[d]->mass1 : 0.0);
+                const Set::Scalar fl = ((mu[0] > 0.0) ? Fl[d]->mass0 : 0.0) + ((mu[1] > 0.0) ? Fl[d]->mass1 : 0.0);
+                ad += (fh * dhi - fl * dlo) / DX[d];
+            }
+            rhs(i, j, k, NEB) = -ad;
+        }
         Set::Scalar Em[3][3], S[3][3], W;
         load(eb, i, j, k, Em);
-        stress(matAt(sp, i, j, k), Em, m0(i, j, k), m1(i, j, k), S, W);
+        stress(matAtD(sp, eb, i, j, k, m0(i, j, k), m1(i, j, k)), Em, m0(i, j, k), m1(i, j, k), S, W);
         diag(i, j, k, 0) = S[0][0]; diag(i, j, k, 1) = S[1][1]; diag(i, j, k, 2) = S[2][2];
         diag(i, j, k, 3) = S[0][1]; diag(i, j, k, 4) = S[0][2]; diag(i, j, k, 5) = S[1][2];
         diag(i, j, k, 6) = W;

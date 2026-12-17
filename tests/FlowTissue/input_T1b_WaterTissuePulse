@@ -1,0 +1,125 @@
+# ============================================================================
+# FlowTissue / T1-b: normal-incidence acoustic pulse, water | soft tissue  [2026-12-16]
+#
+# A right-running Gaussian pressure pulse p' = A exp(-((x - x0)/w)^2) in water (rho 1000, c 1480) hits a
+# plane water | tissue interface at x = xi (tissue rho 1060, c 1580, shear modulus G = elastic.mu0).
+# Linear acoustics (pressure amplitudes):  R = (Z_t - Z_w)/(Z_t + Z_w),  T = 2 Z_t/(Z_t + Z_w),  Z = rho c_l,
+# c_l^2 = c^2 + (4/3) G/rho  (the shear modulus changes c_l by < 1e-4 for G <= 210 kPa: R, T shear-independent).
+# Measured: pulse integrals  int p'_r dx / int p'_i dx = R,  int p'_t dx / int p'_i dx = T c_t / c_w.
+# Phase 0 (eta = 1) tissue on the right, phase 1 water on the left.  Single level.
+# Check: python3 tests/FlowTissue/reference/t1b_pulse_check.py <run dirs>
+# ============================================================================
+plot_file = ./tests/FlowTissue/output_T1b
+
+Riemann_Solver.type = hllc_elastic
+Limiter.type        = minmod
+nghost = 4
+integration.type    = RungeKutta
+integration.rk.type = 3
+
+elastic.on      = 1
+elastic.mu0     = 5.0e3      # tissue shear modulus G [Pa]
+elastic.rhoref0 = 1060.0
+
+eta.ic.type = expression
+eta.ic.expression.constant.xi = 2.0e-3
+eta.ic.expression.constant.eps = 1.0e-5
+# smooth (tanh, 2 cells) interface + equalize_ic_pressure: a sharp step left a stuck -5.3 kPa pressure in the
+# interface cell after the pulse and a -70 Pa offset in the tissue (base solver, G = 0 too)
+eta.ic.expression.region0 = "1.0e-6 + (1.0 - 2.0e-6)*0.5*(1.0 + tanh((x - xi)/eps))"
+epsilon = 1.0e-5
+equalize_ic_pressure = 1
+
+amr.plot_dt = 1.0e-7
+amr.max_level = 0
+amr.max_grid_size = 500000
+amr.blocking_factor = 2
+amr.n_cell = 800 4
+geometry.prob_lo = 0.0    -1.0e-5  0.0
+geometry.prob_hi = 4.0e-3  1.0e-5  0.0
+geometry.is_periodic = 0 1 0
+
+timestep  = 1.0e-10
+dynamictimestep.on  = 1
+dynamictimestep.max = 1.0e-8
+dynamictimestep.min = 1.0e-14
+stop_time = 1.2e-6
+
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0
+q.ic.type = constant
+q.ic.constant.value = 0.0
+
+cfl   = 0.4
+
+# tissue: c = 1580 m/s at p = 1e5
+eos0.gamma = 4.4
+eos0.p0 = 6.0135e8
+eos0.cp = 4186.0
+eos0.cv = 3600.0
+# water: c = 1480 m/s
+eos1.gamma = 4.4
+eos1.p0 = 4.978e8
+eos1.cp = 4186.0
+eos1.cv = 3600.0
+
+mu0   = 0.0
+mu1   = 0.0
+sigma = 0.0
+pref = 0.0
+
+# right-running pulse in the water: p' = A g, u = p'/(rho c), rho' = p'/c^2
+density0.ic.type = constant
+density0.ic.constant.value = 1060.0
+velocity0.ic.type = constant
+velocity0.ic.constant.value = 0.0 0.0
+pressure0.ic.type = constant
+pressure0.ic.constant.value = 1.0e5
+
+density1.ic.type = expression
+density1.ic.expression.constant.A = 1.0e4
+density1.ic.expression.constant.x0 = 1.0e-3
+density1.ic.expression.constant.w = 5.0e-5
+density1.ic.expression.region0 = "1000.0 + A*exp(-((x - x0)/w)^2)/(1480.0*1480.0)"
+velocity1.ic.type = expression
+velocity1.ic.expression.constant.A = 1.0e4
+velocity1.ic.expression.constant.x0 = 1.0e-3
+velocity1.ic.expression.constant.w = 5.0e-5
+velocity1.ic.expression.region0 = "A*exp(-((x - x0)/w)^2)/(1000.0*1480.0)"
+velocity1.ic.expression.region1 = "0.0"
+pressure1.ic.type = expression
+pressure1.ic.expression.constant.A = 1.0e4
+pressure1.ic.expression.constant.x0 = 1.0e-3
+pressure1.ic.expression.constant.w = 5.0e-5
+pressure1.ic.expression.region0 = "1.0e5 + A*exp(-((x - x0)/w)^2)"
+
+eta.bc.type.xhi = neumann
+eta.bc.type.xlo = neumann
+eta.bc.type.ylo = periodic
+eta.bc.type.yhi = periodic
+density.bc.type.xhi = neumann
+density.bc.type.xlo = neumann
+density.bc.type.ylo = periodic
+density.bc.type.yhi = periodic
+energy.bc.type.xhi = neumann
+energy.bc.type.xlo = neumann
+energy.bc.type.ylo = periodic
+energy.bc.type.yhi = periodic
+momentum.bc.type.xhi = neumann neumann
+momentum.bc.type.xlo = neumann neumann
+momentum.bc.type.ylo = periodic periodic
+momentum.bc.type.yhi = periodic periodic
+
+eta_refinement_criterion   = 100000.1
+omega_refinement_criterion = 100000.1
+gradu_refinement_criterion = 100000.0
+rho_refinement_criterion   = 100000.0
+p_refinement_criterion     = 100000.0
+
+Dv = 0
+apply_surface_tension = 0
+apply_weight = 0
+apply_vaporization = 0
+apply_ahe   = 1
+ahe.method  = 0
+cutoff = 1e-4

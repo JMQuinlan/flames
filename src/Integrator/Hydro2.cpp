@@ -438,6 +438,12 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
 
         // EMBEDDED SOLID BOUNDARY (see FlowWedge for examples)
         pp_query_default("apply_embedded_solid", value.embedded.apply, 0);  // Apply Solid Boundry 1 --> "Domain has solid boundry"
+        // [2026-12-16] CUTSOLID: a NON-SOLVED solid (default 0 = off, bit-identical).  The wall is the
+        // sharp static wall of the embedded solid (solid.wall_flux = 1 is forced, no-penetration, no-slip
+        // by default, cutsolid.slip = 1 for slip); boxes deep inside the solid skip all work (CutSolid.H).
+        // Geometry/target from cutsolid.{phi,density,pressure,momentum}.ic, else the solid.* ones.
+        pp_query_default("cutsolid.on", value.cutsolid.on, 0);
+        if (value.cutsolid.on) value.embedded.apply = 1;
         if (value.visc_subcycle && value.embedded.apply)
         {
             // not implemented with the embedded solid: fall back to the RK-stage path
@@ -498,6 +504,22 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         if (value.embedded.wall_flux != 0 && value.embedded.wall_flux != 1)
             Util::Abort(INFO, "solid.wall_flux must be 0 or 1");
         pp_query_default("solid.wall_flux_cells", value.embedded.wall_flux_cells, 2.0);
+        if (value.cutsolid.on)   // [2026-12-16] CutSolid: sharp wall always, slip from cutsolid.slip (default no-slip)
+        {
+            if (value.embedded.wall_flux_auto == 0 && value.embedded.wall_flux != 1)
+                Util::Warning(INFO, "cutsolid.on = 1 forces solid.wall_flux = 1");
+            value.embedded.wall_flux = 1;
+            value.embedded.wall_flux_auto = 0;
+            pp_query_default("cutsolid.slip", value.embedded.slip, 0);          // 0 = no-slip (default), 1 = slip
+            pp_query_default("cutsolid.margin", value.cutsolid.margin, -1);     // active solid cells next to the fluid (< 0: nghost)
+            pp_query_default("cutsolid.full_steps", value.cutsolid.full_steps, 2);
+            pp_query_default("cutsolid.balance", value.cutsolid.balance, 1);    // cost-weighted box distribution
+            pp_query_default("cutsolid.verbose", value.cutsolid.verbose, 1);
+            if (!pp.contains("cutsolid.phi.ic.type") && !pp.contains("solid.phi.ic.type"))
+                Util::Abort(INFO, "cutsolid.on = 1 needs the geometry: cutsolid.phi.ic (or solid.phi.ic), phi = 1 fluid, 0 solid");
+            if (value.cutsolid.full_steps < 2)
+                Util::Abort(INFO, "cutsolid.full_steps must be >= 2 (both halves of the old/new swap are filled)");
+        }
         // [2026-09-27] Sharp-wall viscous stencil (see RHS): 1 = viscous terms see the
         // no-slip wall on the fluid|solid FACE (mirrored velocity), consistent with the
         // mirrored Riemann flux; 0 = solid cells' own velocity one cell away (validated
@@ -507,7 +529,9 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         // [2026-10-02] 2 = TRUE-SURFACE viscous ghost: the wall is placed at phi = 0.5
         // (ratio r = (0.5 - phi_s)/(phi_f - 0.5), cap 4), which removes the staircase
         // over-count of 1; identical to 1 for a 0/1 phi.  See RHS.
-        pp_query_default("solid.visc_mirror", value.embedded.visc_mirror, 0);
+        // [2026-12-16] CutSolid defaults to 2: flat no-slip wall 0.3 cell off the face, Stokes-I u error
+        // L2 0.04 % (2) vs 0.54 % (1) vs 1.43 % (0); equal to 1 on a face-aligned wall (0.01 %).
+        pp_query_default("solid.visc_mirror", value.embedded.visc_mirror, value.cutsolid.on ? 2 : 0);
         // [2026-09-29] Sharp-wall geometry (see RHS): 1 = SLIP walls reflect the ghost
         // (wall-face Riemann problem and reconstruction window) about the TRUE surface
         // normal n = grad(phi)/|grad(phi)| (Gaussian-smoothed, radius 3) -- ghost-cell
@@ -532,7 +556,10 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         pp_query_default("solid.wall_image", value.embedded.wall_image, 1);
         // [2026-09-30] same for NO-SLIP walls (ghost velocity -r (u - u_s), linear to zero at
         // phi = 0.5).  Identical to the plain mirror for a 0/1 phi.
-        pp_query_default("solid.wall_image_noslip", value.embedded.wall_image_noslip, 1);
+        // [2026-12-16] 2 = image on the TANGENTIAL component only (normal mirrored exactly: no flux through the wall).
+        // [2026-12-16] CutSolid defaults to 2 (no-slip nozzle: 1 leaked through the wall, wall cell T/T_core 0.90;
+        // 2 gives 1.60 without conduction, the adiabatic-recovery level).
+        pp_query_default("solid.wall_image_noslip", value.embedded.wall_image_noslip, value.cutsolid.on ? 2 : 1);
         // [2026-10-05] MOVING RIGID SOLID.
         // solid.wall_vel_surface (default 1): wall velocity evaluated at the true surface
         //   point between the fluid and solid cells (see wall_vel in RHS).  Only matters
@@ -707,6 +734,34 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
             if ((!ch_.empty() && (int)ch_.size() != n) || (!gt_.empty() && (int)gt_.size() != n))
                 Util::Abort(INFO, "elastic.species.chi / gtn: one value per species of phase ", ph);
             for (int s_ = 0; s_ < n; ++s_) { value.elastic.sp_chi[s_] = ch_.empty() ? 0.0 : ch_[s_]; value.elastic.sp_gtn[s_] = gt_.empty() ? 0.0 : gt_[s_]; }
+            // [2026-12-16] per-species damage thresholds (ultimate Hencky VM strain, max stretch; <= 0: never fails)
+            std::vector<Set::Scalar> de_, dl_;
+            pp.queryarr("elastic.damage.species.strain", de_); pp.queryarr("elastic.damage.species.stretch", dl_);
+            if ((!de_.empty() && (int)de_.size() != n) || (!dl_.empty() && (int)dl_.size() != n))
+                Util::Abort(INFO, "elastic.damage.species.strain / stretch: one value per species of phase ", ph);
+            for (int s_ = 0; s_ < n; ++s_) { value.elastic.sp_deps[s_] = de_.empty() ? 0.0 : de_[s_]; value.elastic.sp_dlam[s_] = dl_.empty() ? 0.0 : dl_[s_]; }
+        }
+        if (value.elastic.on && !value.elastic.sp_on && (pp.contains("elastic.damage.species.strain") || pp.contains("elastic.damage.species.stretch")))
+            Util::Abort(INFO, "elastic.damage.species.*: needs elastic.species.mu");
+        // [2026-12-16] elastic.visc.on = 1: per-species Kelvin-Voigt viscosity elastic.visc.mu (one value per species of
+        // the elastic.species.mu phase) replaces that phase's mu0 / mu1 in the sub-cycled flux-form operator (Hydro2_Solid.H)
+        if (value.elastic.on)
+        {
+            pp_query_default("elastic.visc.on", value.elastic.visc_on, 0);
+            if (value.elastic.visc_on)
+            {
+                if (!value.elastic.sp_on) Util::Abort(INFO, "elastic.visc.on = 1 needs elastic.species.mu");
+                if (!value.visc_subcycle || !value.visc_flux_form)
+                    Util::Abort(INFO, "elastic.visc.on = 1 needs visc_subcycle = 1 and visc.flux_form = 1");
+                std::vector<Set::Scalar> vm_;
+                pp.queryarr("elastic.visc.mu", vm_);
+                if ((int)vm_.size() != value.elastic.sp_n) Util::Abort(INFO, "elastic.visc.mu: one value per species of phase ", value.elastic.sp_ph);
+                for (int s_ = 0; s_ < value.elastic.sp_n; ++s_)
+                {
+                    if (vm_[s_] < 0.0) Util::Abort(INFO, "elastic.visc.mu must be >= 0");
+                    value.elastic.sp_visc[s_] = vm_[s_];
+                }
+            }
         }
         if (value.elastic.on && value.elastic.comp_on)
         {
@@ -1743,6 +1798,15 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                 // [2026-11-24] RADIAL ghost source: 0 = near-axis profile at the same r (default);
                 // 1 = local mirror: interior cell at the same r on the rows next to the face.
                 pp_query_validate("radial.ghost_fill", value.radial_ghost_fill, {0, 1});
+                // [2026-12-16] deforming solid in a RADIAL slab: the cobasis is a tensor.  1 = every cobasis ghost from
+                // the radial / hoop components of the axis row (RadialCobasisGhostFill); 0 = zero-gradient ghosts, whose
+                // shear stress S_xy at the transverse faces is wrong (half the hoop stress (S_rr - S_tt)/r is lost)
+                if (value.elastic.on)
+                {
+                    pp_query_validate("elastic.radial_cobasis", value.radial_cobasis, {0, 1});
+                    // [2026-12-16 merge] D1's Hydro2_Solid.H RadialFill (always on with elastic + RADIAL) already gives the
+                    // radially symmetric cobasis ghosts; radial_cobasis = 1 re-fills them with T1T2's equivalent routine.
+                }
                 // every registered field BC must say RADIAL on those faces too
                 for (const char *f : {"eta", "energy", "momentum"})
                     for (int d = 1; d < AMREX_SPACEDIM; ++d)
@@ -1753,6 +1817,7 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                             if (!BC::BCUtil::IsRadial(BC::BCUtil::ReadString(x)))
                                 Util::Abort(INFO, "RADIAL: ", f, ".bc.type.", tf[d - 1], " must also be RADIAL");
                     }
+                value.elastic.radial = value.elastic.on ? 1 : 0;   // [2026-12-16] radially symmetric cobasis ghosts (Hydro2_Solid.H RadialFill)
                 Util::Message(INFO, "RADIAL slab: ", AMREX_SPACEDIM == 3 ? "spherical" : "cylindrical",
                               " symmetry about the origin, ghosts on the transverse hi faces from the axis row");
             }
@@ -1892,8 +1957,10 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         // ELASTIC SOLID PHASE (elastic.on): averaged cobasis E^b_i + stress diagnostics
         if (value.elastic.on)
         {
-            value.RegisterNewFab(value.elastic.ebasis_mf,     value.elastic.bc, ElasticSolid::NEB, nghost, "ebasis",     true,  true, ElasticSolid::cobasisNames());
-            value.RegisterNewFab(value.elastic.ebasis_old_mf, value.elastic.bc, ElasticSolid::NEB, nghost, "ebasis_old", false, true);
+            value.RegisterNewFab(value.elastic.ebasis_mf,     value.elastic.bc, value.elastic.NC(), nghost, "ebasis",     true,  true, value.elastic.cobasisNames());
+            value.RegisterNewFab(value.elastic.ebasis_old_mf, value.elastic.bc, value.elastic.NC(), nghost, "ebasis_old", false, true);
+            if (value.elastic.dmg_on)   // [2026-12-16] damage d, Hencky VM strain, max principal stretch (Hydro2_Solid.H)
+                value.RegisterNewFab(value.elastic.damage_mf, &value.bc_nothing, 3, 0, "damage", true, false, { "_d", "_eps", "_lmax" });
             value.RegisterNewFab(value.elastic.stress_mf,    &value.bc_nothing, 7, 0, "elastic", true, false,
                                  { "_Sxx", "_Syy", "_Szz", "_Sxy", "_Sxz", "_Syz", "_W" });
             if (value.elastic.plastic)
@@ -2015,6 +2082,10 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                                                                                                                                    "100","101",
                                                                                                                                    "110","111"});                   // hess_u Flux
         value.RegisterNewFab(value.Vap_dot_mf, &value.bc_nothing, AMREX_SPACEDIM + 3, 0, "Vap_dot", diag, false, { "_eta", "_rho", AMREX_D_DECL("_Mx", "_My", "_Mz"), "_E" });    // Momentum Flux
+        // [2026-12-16] sonoporation diagnostics (sonopor.on), registered last: the other plot fields keep their order
+        Sonoporation::Parse(value.sonopor, pp, value.species.names, value.species.n0);
+        if (value.sonopor.on)
+            value.RegisterNewFab(value.sonopor.mf, &value.bc_nothing, Sonoporation::NC, 0, "sonopor", true, true, Sonoporation::names());
         
     }
 
@@ -2057,17 +2128,22 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
     //   solid.energy{0,1}  -> prescribed per-phase internal energies in solid.
     if (value.embedded.apply)
     {
+        // [2026-12-16] cutsolid.<name>.ic, when given, replaces solid.<name>.ic
+        auto es_ic = [&](const std::string &nm) -> std::string {
+            const std::string c = "cutsolid." + nm + ".ic";
+            return (value.cutsolid.on && pp.contains((c + ".type").c_str())) ? c : "solid." + nm + ".ic";
+        };
 #if (AMREX_SPACEDIM == 3)
         // 3D build: also offer "stl" geometry (IC::STL -> self-contained Util::STL, no EB).
-        pp.select_default<IC::Constant,IC::Expression,IC::BMP,IC::PNG,IC::STL>("solid.phi.ic", value.embedded.phi_ic, value.geom);
+        pp.select_default<IC::Constant,IC::Expression,IC::BMP,IC::PNG,IC::STL>(es_ic("phi"), value.embedded.phi_ic, value.geom);
 #else
-        pp.select_default<IC::Constant,IC::Expression,IC::BMP,IC::PNG>("solid.phi.ic",       value.embedded.phi_ic,      value.geom);
+        pp.select_default<IC::Constant,IC::Expression,IC::BMP,IC::PNG>(es_ic("phi"),       value.embedded.phi_ic,      value.geom);
 #endif
         // Single-phase solid input: total density + pressure (+ momentum).  The
         // per-phase target slots are derived from these by InitEmbeddedSolidTarget.
-        pp.select_default<IC::Constant,IC::Expression>("solid.density.ic",                  value.embedded.density_ic,  value.geom);
-        pp.select_default<IC::Constant,IC::Expression>("solid.pressure.ic",                 value.embedded.pressure_ic, value.geom);
-        pp.select_default<IC::Constant,IC::Expression>("solid.momentum.ic",                 value.embedded.momentum_ic, value.geom);
+        pp.select_default<IC::Constant,IC::Expression>(es_ic("density"),                  value.embedded.density_ic,  value.geom);
+        pp.select_default<IC::Constant,IC::Expression>(es_ic("pressure"),                 value.embedded.pressure_ic, value.geom);
+        pp.select_default<IC::Constant,IC::Expression>(es_ic("momentum"),                 value.embedded.momentum_ic, value.geom);
     }
 
 
@@ -2413,8 +2489,28 @@ void Hydro2::Initialize(int lev)
         Util::Abort(INFO, "elastic.compaction = 1 uses the colour function field and cannot be combined with marmottant = 1");
     if (species.on && species.pele.on && ((species.pele.ph == 0 ? eos0.P0() : eos1.P0()) != 0.0))
         Util::Abort(INFO, "species.eos = pele: the phase that carries the mechanism species must have p0 = 0 (ideal gases)");
+    // [2026-12-16] allowed when every species of a phase has that phase's gamma, c_v (and pinf, stage 2b): the
+    // mixture is then exactly the phase EOS the NSCBC faces use (e.g. water | hydrogel species that differ only
+    // in shear modulus, elastic.species.mu).  Species with their own EOS constants are still rejected.
     if (species.on && species.eos_mix && (nscbc_bc || nscbc4_bc))
-        Util::Abort(INFO, "species.eos = mixture is not available with the NSCBC boundaries yet (they use the phase constants)");
+    {
+        bool same = !species.pele.on;
+        for (int ph = 0; ph < 2 && same; ++ph)
+        {
+            const Solver::EOS::Tammann &eph = ph ? eos1 : eos0;
+            const int n = ph ? species.n1 : species.n0, c0 = ph ? species.n0 : 0;
+            for (int s = 0; s < n; ++s)
+            {
+                auto rel = [](Set::Scalar a, Set::Scalar b) { return std::abs(a - b) <= 1.0e-12 * std::max(std::abs(a), std::abs(b)); };
+                if (!rel(species.sgam[c0 + s], eph.Gamma()) || !rel(species.scv[c0 + s], eph.Cv())
+                    || (species.has_pi[ph] && !rel(species.spi[c0 + s], eph.P0())))
+                    same = false;
+            }
+        }
+        if (!same)
+            Util::Abort(INFO, "species.eos = mixture with NSCBC boundaries needs every species to have its phase's gamma, cv (and pinf): the NSCBC faces use the phase constants");
+        Util::Message(INFO, "species.eos = mixture with NSCBC: every species has its phase's EOS constants (mixture = phase EOS)");
+    }
     if (species.on)     // mass fractions from species.ic -> partial densities, majority species closed to the phase mass
     {
         species.Y_mf[lev]->setVal(0.0);
@@ -2431,6 +2527,12 @@ void Hydro2::Initialize(int lev)
         amrex::MultiFab::Copy(*species.old_mf[lev], *species.mf[lev], 0, 0, species.ns(), species.mf[lev]->nGrow());
     }
     if (entropy_on) ComputeEntropy(lev);     // after the solid temperature is set (the plot file of step 0)
+    if (sonopor.on)     // [2026-12-16] running maxima start from 0, first-exceedance times from -1
+    {
+        sonopor.mf[lev]->setVal(0.0);
+        for (int c : {(int)Sonoporation::T_SHEAR, (int)Sonoporation::T_HYD, (int)Sonoporation::T_KIN}) sonopor.mf[lev]->setVal(-1.0, c, 1);
+        ComputeSonoporation(lev, 0.0);
+    }
 
     Util::ParallelMessage(INFO, "Finished initialization, begginning time iteration");
 }
@@ -2791,6 +2893,7 @@ void Hydro2::TimeStepBegin(Set::Scalar, int /*iter*/)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 void Hydro2::TimeStepComplete(Set::Scalar time, int lev)
 {
+    if (sonopor.on) SonoporationLog(lev);   // [2026-12-16] (the second argument is the coarse step index)
     if (dynamictimestep.on)
     {
         Integrator::DynamicTimestep_Update();
@@ -2885,7 +2988,7 @@ Hydro2::RHS(int lev,
     if (species.on)       // ghosts are filled by FillGhost4BC below
         amrex::MultiFab::Copy(*species.mf[lev], *species_mf_in, 0, 0, species.ns(), 0);
     if (elastic.on)   // ghosts are filled by FillGhost4BC below
-        amrex::MultiFab::Copy(*elastic.ebasis_mf[lev], *ebasis_mf_in, 0, 0, ElasticSolid::NEB, 0);
+        amrex::MultiFab::Copy(*elastic.ebasis_mf[lev], *ebasis_mf_in, 0, 0, elastic.NC(), 0);
 
     // Eta Fields
 
@@ -2894,6 +2997,7 @@ Hydro2::RHS(int lev,
 #endif
     for (amrex::MFIter mfi(*(velocity_mf)[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox();
 
         auto rho_eta0 = rho_eta0_mf[lev]->array(mfi);
@@ -2916,6 +3020,7 @@ Hydro2::RHS(int lev,
 #endif
     for (amrex::MFIter mfi(*(velocity_mf)[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox();
 
         // CONSERVATIVE
@@ -3365,6 +3470,15 @@ Hydro2::RHS(int lev,
     amrex::FArrayBox prim_cache_fab;
     for (amrex::MFIter mfi(*(velocity_mf)[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        // [2026-12-16] CutSolid deep-solid box: no flux work, zero RHS (state stays frozen)
+        if (cutsolid.Skip(lev, mfi))
+        {
+            const amrex::Box &zb = mfi.tilebox();
+            for (amrex::MultiFab *r : {&rho_eta0_rhs_mf, &rho_eta1_rhs_mf, &M_rhs_mf, &E_rhs_mf, &eta_rhs_mf, &E0_rhs_mf, &E1_rhs_mf, &shell_rhs_mf, &cfun_rhs_mf,
+                                       ebasis_rhs_mf, vapor_rhs_mf, species_rhs_mf})
+                if (r) (*r)[mfi].setVal<amrex::RunOn::Host>(0.0, zb, 0, r->nComp());
+            continue;
+        }
         const amrex::Box &bx = mfi.tilebox();
         // PRIMARY FLUIDS
         // FLUID 0
@@ -3658,6 +3772,10 @@ Hydro2::RHS(int lev,
         const bool sharp_wall = embedded.apply && embedded.wall_flux;
         const bool visc_mirror = embedded.visc_mirror != 0;
         const bool noslip_wall = sharp_wall && !embedded.slip;
+        // [2026-12-16] CutSolid slip wall: the viscous stencil sees a SLIP ghost (normal velocity
+        // mirrored, tangential copied -> zero wall shear).  The plain sharp wall keeps reading the
+        // solid's u = 0 (no-slip shear even with solid.slip = 1); unchanged.
+        const bool cs_slip_visc = cutsolid.on && sharp_wall && embedded.slip;
         // [2026-09-29] SURFACE-NORMAL WALL (solid.wall_normal = 1, sharp wall only).
         // The staircase faces are x/y(/z) faces, but the body surface is not: the
         // old ghost-mirror reflected the velocity about the FACE normal, so every
@@ -3671,6 +3789,7 @@ Hydro2::RHS(int lev,
         const Set::Scalar wall_ratio_max = embedded.wall_image ? 4.0 : 1.0;   // 1 = plain mirror (r = 1 cap -> exactly the old reflection when phi is 0/1)
         // [2026-09-30] no-slip walls: same true-surface ghost (solid.wall_image_noslip)
         const bool noslip_image = noslip_wall && embedded.wall_image_noslip;
+        const bool noslip_img_tan = noslip_image && embedded.wall_image_noslip == 2;   // [2026-12-16] tangential-only image
         const Set::Scalar noslip_ratio_max = 4.0;
         // raw smoothed gradient of phi at cell (i,j,k) (indices clamped to the fab)
         // Unit wall normal at the fluid|solid face between fluid cell f and solid
@@ -4054,7 +4173,11 @@ Hydro2::RHS(int lev,
                             const Set::Scalar ratio = std::min((mg - t) / (t + ms - 1), noslip_ratio_max);
                             const Set::Scalar usn = Uw[dir];
                             const Set::Scalar ust = Uw[(dir + 1) % AMREX_SPACEDIM];
-                            q.u = usn - ratio * (prim[src].u - usn);
+                            // [2026-12-16] wall_image_noslip = 2: the NORMAL component keeps the exact mirror
+                            // (u* = u_s,n at the face, no mass/energy through the wall); only the tangential
+                            // component takes the true-surface ratio.  1 scaled both: u* != 0, fluid leaked into
+                            // the reset solid cells and the no-slip wall cell ran 10 % COLD (nozzle, T/T_core 0.90).
+                            if (!noslip_img_tan) q.u = usn - ratio * (prim[src].u - usn);
                             q.v = ust - ratio * (prim[src].v - ust);
 #if AMREX_SPACEDIM == 3
                             const Set::Scalar ust2 = Uw[(dir + 2) % AMREX_SPACEDIM];
@@ -4254,7 +4377,7 @@ Hydro2::RHS(int lev,
                                 Set::Scalar r = (0.5 - phs) / std::max(phf - 0.5, 1e-3);
                                 r = std::min(std::max(r, 0.0), noslip_ratio_max);
                                 const Set::Scalar ust = Uw[(d + 1) % AMREX_SPACEDIM];
-                                pg.u = us_n - r * (pf.u - us_n);
+                                if (!noslip_img_tan) pg.u = us_n - r * (pf.u - us_n);   // [2026-12-16] 2: normal mirrored exactly
                                 pg.v = ust  - r * (pf.v - ust);
 #if AMREX_SPACEDIM == 3
                                 const Set::Scalar ust2 = Uw[(d + 2) % AMREX_SPACEDIM];
@@ -4465,7 +4588,7 @@ Hydro2::RHS(int lev,
             //     neighbour n the face shear is mu (u_n - u_g)/dx with
             //     u_g = 2 u_s - u_n, i.e. exactly what the fluid cell loses, so
             //     the reported viscous force is the one the fluid feels.
-            if (viscous && sharp_wall && visc_mirror)
+            if (viscous && sharp_wall && (visc_mirror || cs_slip_visc))
             {
                 const bool self_solid = phisol(i, j, k) < 0.5;
                 bool near_wall = false;
@@ -4515,10 +4638,27 @@ Hydro2::RHS(int lev,
                     if (!self_solid)
                     {
                         const Set::Scalar ph_c = phisol(i, j, k);
+                        // [2026-12-16] cs_slip_visc: wall normal at this fluid cell (grad phi points into the fluid)
+                        Set::Vector nw = Numeric::Gradient(phisol, i, j, k, 0, DX);
+                        const Set::Scalar nwm = nw.norm();
+                        if (nwm > 0.0) nw /= nwm;
                         // mirrored velocity at offset (a,b,c): plain (r = 1) or true-surface ghost
                         auto um = [&](int a, int b, int c, int r) {
                             const Set::Scalar ph = phisol(i + a, j + b, k + c);
                             if (ph >= 0.5) return uraw(a, b, c, r);
+                            if (cs_slip_visc)   // slip ghost: u_g = u_c - 2 ((u_c - u_w).n) n
+                            {
+                                Set::Vector n = nw;
+                                if (nwm <= 0.0)
+                                {
+                                    const int off[3] = {a, b, c};
+                                    for (int q = 0; q < AMREX_SPACEDIM; q++) n(q) = -off[q];
+                                    n /= std::max(n.norm(), 1e-30);
+                                }
+                                Set::Scalar dn = 0.0;
+                                for (int q = 0; q < AMREX_SPACEDIM; q++) dn += (uc[q] - uwall(a, b, c, q)) * n(q);
+                                return uc[r] - 2.0 * dn * n(r);
+                            }
                             const Set::Scalar uw = uwall(a, b, c, r);
                             return uw - visc_ratio(ph_c, ph) * (uc[r] - uw);
                         };
@@ -4551,7 +4691,7 @@ Hydro2::RHS(int lev,
                                 {
                                     const int a = sgn * e[p][0], b = sgn * e[p][1], c = sgn * e[p][2];
                                     const Set::Scalar ph_n = phisol(i + a, j + b, k + c);
-                                    if (ph_n >= 0.5)
+                                    if (ph_n >= 0.5 && !cs_slip_visc)   // [2026-12-16] slip: no wall shear
                                         hess_u(r, p, p) += (1.0 + visc_ratio(ph_n, ph_c)) * (uraw(a, b, c, r) - uwall(0, 0, 0, r)) / (DX[p] * DX[p]);
                                 }
                     }
@@ -6053,6 +6193,7 @@ Hydro2::RHS(int lev,
 #endif
             for (amrex::MFIter mfi(M_rhs_mf, HydroTiling()); mfi.isValid(); ++mfi)
             {
+                if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
                 const amrex::Box &bx = mfi.tilebox();
                 auto phi = embedded.phi_mf[lev]->const_array(mfi);
                 auto R   = rs.const_array(mfi);
@@ -6104,6 +6245,7 @@ Hydro2::RHS(int lev,
 #endif
         for (amrex::MFIter mfi(M_rhs_mf, HydroTiling()); mfi.isValid(); ++mfi)
         {
+            if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
             const amrex::Box &bx = mfi.tilebox();
             auto phi = embedded.phi_mf[lev]->const_array(mfi);
             auto r0  = rho_eta0_rhs_mf.array(mfi);
@@ -6206,6 +6348,13 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 
     // MOVING RIGID SOLID (solid.moving): bring the geometry to this step's start time.
     if (embedded.apply && (embedded.moving || ablation.on)) UpdateMovingSolid(lev, time, dt);
+    // [2026-12-16] CutSolid: (re)build the deep-solid box flags of this level when its grids changed
+    if (cutsolid.NeedsBuild(lev, embedded.phi_mf[lev]->boxArray()))
+    {
+        if (embedded.moving || ablation.on) Util::Abort(INFO, "cutsolid.on needs a static solid (no solid.moving / ablation.on)");
+        embedded.phi_mf[lev]->FillBoundary(geom[lev].periodicity());
+        cutsolid.Build(lev, *embedded.phi_mf[lev], geom[lev], nghost);
+    }
 
     // shell.slip = 7: on the first step from t = 0 turn the IC areal density Gamma (shell field)
     // into the transported m = Gamma |grad psi|.  Levels made later by regrid get m by
@@ -6273,7 +6422,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
     solution_new.emplace_back(*energy1_mf[lev].get(),           amrex::MakeType::make_alias, 0, 1);
     solution_new.emplace_back(*shell_mf[lev].get(),             amrex::MakeType::make_alias, 0, 1);
     solution_new.emplace_back(*cfun_mf[lev].get(),              amrex::MakeType::make_alias, 0, 1);
-    if (elastic.on) solution_new.emplace_back(*elastic.ebasis_mf[lev].get(), amrex::MakeType::make_alias, 0, ElasticSolid::NEB);   // [ix_el]
+    if (elastic.on) solution_new.emplace_back(*elastic.ebasis_mf[lev].get(), amrex::MakeType::make_alias, 0, elastic.NC());   // [ix_el]
     if (phasechange.on) solution_new.emplace_back(*phasechange.vapor_mf[lev].get(), amrex::MakeType::make_alias, 0, 1);            // [ix_pc]
     if (species.on) solution_new.emplace_back(*species.mf[lev].get(), amrex::MakeType::make_alias, 0, species.ns());                  // [ix_sp]
 
@@ -6287,7 +6436,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
     solution_old.emplace_back(*energy1_old_mf[lev].get(),       amrex::MakeType::make_alias, 0, 1);
     solution_old.emplace_back(*shell_old_mf[lev].get(),         amrex::MakeType::make_alias, 0, 1);
     solution_old.emplace_back(*cfun_old_mf[lev].get(),          amrex::MakeType::make_alias, 0, 1);
-    if (elastic.on) solution_old.emplace_back(*elastic.ebasis_old_mf[lev].get(), amrex::MakeType::make_alias, 0, ElasticSolid::NEB);
+    if (elastic.on) solution_old.emplace_back(*elastic.ebasis_old_mf[lev].get(), amrex::MakeType::make_alias, 0, elastic.NC());
     if (phasechange.on) solution_old.emplace_back(*phasechange.vapor_old_mf[lev].get(), amrex::MakeType::make_alias, 0, 1);
     if (species.on) solution_old.emplace_back(*species.old_mf[lev].get(), amrex::MakeType::make_alias, 0, species.ns());
 
@@ -6344,7 +6493,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
         amrex::MultiFab::Copy(*energy1_mf[lev],        stage_mf[6], 0, 0, 1,              nghost);
         amrex::MultiFab::Copy(*shell_mf[lev],          stage_mf[7], 0, 0, 1,              nghost);
         amrex::MultiFab::Copy(*cfun_mf[lev],           stage_mf[8], 0, 0, 1,              nghost);
-        if (elastic.on) amrex::MultiFab::Copy(*elastic.ebasis_mf[lev], stage_mf[ix_el], 0, 0, ElasticSolid::NEB, nghost);
+        if (elastic.on) amrex::MultiFab::Copy(*elastic.ebasis_mf[lev], stage_mf[ix_el], 0, 0, elastic.NC(), nghost);
         if (phasechange.on) amrex::MultiFab::Copy(*phasechange.vapor_mf[lev], stage_mf[ix_pc], 0, 0, 1, nghost);
         if (species.on) { amrex::MultiFab::Copy(*species.mf[lev], stage_mf[ix_sp], 0, 0, species.ns(), nghost); CloseSpecies(lev, false); }
 
@@ -6359,6 +6508,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 #endif
         for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
         {
+            if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
             const amrex::Box &bx = mfi.tilebox();
             auto eta = eta_mf[lev]->array(mfi);
             amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
@@ -6379,7 +6529,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
         amrex::MultiFab::Copy(stage_mf[6], *energy1_mf[lev],        0, 0, 1,              nghost);
         amrex::MultiFab::Copy(stage_mf[7], *shell_mf[lev],          0, 0, 1,              nghost);
         amrex::MultiFab::Copy(stage_mf[8], *cfun_mf[lev],           0, 0, 1,              nghost);
-        if (elastic.on) amrex::MultiFab::Copy(stage_mf[ix_el], *elastic.ebasis_mf[lev], 0, 0, ElasticSolid::NEB, nghost);
+        if (elastic.on) amrex::MultiFab::Copy(stage_mf[ix_el], *elastic.ebasis_mf[lev], 0, 0, elastic.NC(), nghost);
         if (phasechange.on) amrex::MultiFab::Copy(stage_mf[ix_pc], *phasechange.vapor_mf[lev], 0, 0, 1, nghost);
         if (species.on) amrex::MultiFab::Copy(stage_mf[ix_sp], *species.mf[lev], 0, 0, species.ns(), nghost);
 
@@ -6409,10 +6559,21 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
     defer_relax = false;
     if (ablation.on && ablation.conduction) ablation.qs_mf[lev]->setVal(0.0);
     timeintegrator.advance(solution_old, solution_new, time, dt);
+    // [2026-12-16] CutSolid: skipped boxes had zero RHS; restore their state bit-exactly (the RK
+    // combinations a u + (1 - a) u are not exact in floating point), so the deep solid stays frozen.
+    if (cutsolid.Active(lev))
+    {
+        for (int n = 0; n < (int)solution_new.size(); ++n)
+            for (amrex::MFIter mfi(solution_new[n], false); mfi.isValid(); ++mfi)
+                if (cutsolid.Skip(lev, mfi))
+                    solution_new[n][mfi].copy<amrex::RunOn::Host>(solution_old[n][mfi], mfi.validbox(), 0, mfi.validbox(), 0, solution_new[n].nComp());
+    }
     if (chem.on) ReactChemistry(lev, dt);       // operator-split reaction step (the primitives are refreshed below)
     if (energetic.on) ReactEnergetic(lev, dt);  // condensed reactant -> gas products (the relaxation follows below)
     // plastic relaxation of the elastic deformation (Favrie & Schmidmayer 2026); the released elastic energy becomes
     // internal energy at the re-initialisation inside the FillGhost4BC below
+    // [2026-12-16] strain-threshold damage (elastic.damage.on): released W stays in rho E unless damage.energy = 1
+    if (elastic.on && elastic.dmg_on) elastic.DamageUpdate(lev, dt, geom[lev], *eta_mf[lev], *rho_eta0_mf[lev], *rho_eta1_mf[lev], (species.on ? species.mf[lev].get() : nullptr), *energy_per_vol_mf[lev], time);
     if (elastic.on && elastic.plastic) elastic.PlasticRelax(lev, dt, *eta_mf[lev], *rho_eta0_mf[lev], *rho_eta1_mf[lev], (species.on ? species.mf[lev].get() : nullptr), cfun_mf[lev].get());
     // in-depth conduction of the solid with the surface fluxes of the stages just taken (energy-conservative)
     if (ablation.on && ablation.conduction) AdvanceSolidTemperature(lev, time, dt);
@@ -6602,6 +6763,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 #endif
         for (amrex::MFIter mfi(*momentum_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
         {
+            if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
             const amrex::Box &bx = mfi.tilebox();
             auto M    = momentum_mf[lev]->array(mfi);
             auto E    = energy_per_vol_mf[lev]->array(mfi);
@@ -6690,6 +6852,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 #endif
     for (amrex::MFIter mfi(*rho_eta0_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox();
         auto rho_eta0 = rho_eta0_mf[lev]->array(mfi);
         auto rho_eta1 = rho_eta1_mf[lev]->array(mfi);
@@ -6856,6 +7019,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 #endif
     for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox();
 
         Set::Patch<Set::Scalar> eta_new = eta_mf.Patch(lev, mfi);
@@ -6888,6 +7052,8 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
             });
         });
     } // end rho, eta solver loop
+
+    if (sonopor.on) ComputeSonoporation(lev, time + dt);   // [2026-12-16] diagnostics of the new state (read only)
 
     // ------------------------------------------------------------
     // Compute CFL for next time step on this level
@@ -6933,6 +7099,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 #endif
     for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox();
     
         Set::Patch<const Set::Scalar> eta_new = eta_mf.Patch(lev, mfi);
@@ -7353,6 +7520,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
     {
         this->DynamicTimestep_SyncTimeStep(lev, dt_max);
     }
+    cutsolid.EndLevelStep(lev);   // [2026-12-16] counts down the unskipped steps after a (re)build
 
 } 
 
@@ -7367,6 +7535,25 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 //   rho_eta0 = eta*rho_s ,  rho_eta1 = (1-eta)*rho_s
 //   E_k      = alpha_k*(p_s + gamma_k*pi_k)/(gamma_k - 1)
 // Called at IC time and after every regrid.  Requires eta_mf populated first.
+// [2026-12-16] cutsolid.balance: deep-solid boxes do no work, so weight each box by its ACTIVE cells
+// (skipped boxes 2% of their size) and distribute with the knapsack.  Off: the AMReX default (unchanged).
+amrex::DistributionMapping Hydro2::MakeDistributionMap(int lev, amrex::BoxArray const& ba)
+{
+    if (!cutsolid.on || !cutsolid.balance || !embedded.phi_ic || amrex::ParallelDescriptor::NProcs() == 1)
+        return amrex::AmrMesh::MakeDistributionMap(lev, ba);
+    amrex::DistributionMapping dm0(ba);
+    Set::Field<Set::Scalar> tmp(lev + 1);
+    tmp[lev].reset(new amrex::MultiFab(ba, dm0, 1, 0));
+    embedded.phi_ic->Initialize(lev, tmp, 0.0);
+    const std::vector<int> flag = CutSolid::FluidNear(*tmp[lev], geom[lev], cutsolid.Margin(nghost));
+    amrex::Vector<amrex::Real> cost(ba.size());
+    for (int b = 0; b < (int)ba.size(); ++b) cost[b] = (amrex::Real)ba[b].numPts() * (flag[b] ? 1.0 : 0.02);
+    amrex::Real eff = 0.0;
+    amrex::DistributionMapping dm = amrex::DistributionMapping::makeKnapSack(cost, eff);
+    if (cutsolid.verbose) Util::Message(INFO, "cutsolid: level ", lev, " boxes distributed by active cells, efficiency ", eff);
+    return dm;
+}
+
 void Hydro2::InitEmbeddedSolidTarget(int lev, Set::Scalar time)
 {
     if (!embedded.apply) return;
@@ -7846,6 +8033,9 @@ void Hydro2::Regrid(int lev, Set::Scalar regrid_time)
 {
     BL_PROFILE("Integrator::Hydro2::Regrid");
 
+    // [2026-12-16] CutSolid: new grids / zeroed derived fields -> rebuild + full steps before skipping
+    cutsolid.Invalidate(lev);
+
     // Zero fill fields
     ZeroDerivedScratchFields(lev);
 
@@ -8149,7 +8339,21 @@ void Hydro2::FillBoundariesWithBC(int lev, Set::Scalar time, BC::BC<Set::Scalar>
         if (mf != nullptr)
         {
             mf->FillBoundary(geom[lev].periodicity());
-            if (bc != nullptr)
+            // [2026-12-16] CutSolid: Constant/Expression BCs only write ghosts OUTSIDE the domain, so
+            // their per-cell sweep is run only on tiles that reach the domain edge and are not deep
+            // solid (same tiles, same order, same values; the redundant second exchange is dropped).
+            if (bc != nullptr && cutsolid.Active(lev) && mf->ixType().cellCentered()
+                && (dynamic_cast<BC::Constant*>(bc) || dynamic_cast<BC::Expression*>(bc)))
+            {
+                const amrex::Box dom = geom[lev].Domain();
+                for (amrex::MFIter mfi(*mf, true); mfi.isValid(); ++mfi)
+                {
+                    const amrex::Box &tb = mfi.tilebox();
+                    if (dom.contains(amrex::grow(tb, mf->nGrow())) || cutsolid.Skip(lev, mfi)) continue;
+                    bc->FillBoundary((*mf)[mfi], tb, mf->nGrow(), 0, mf->nComp(), time);
+                }
+            }
+            else if (bc != nullptr)
             {
                 bc->FillBoundary(*mf, 0, mf->nComp(), time, 0);
             }
@@ -8315,6 +8519,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
     {
         elastic.ResetFluidCells(lev, *eta_mf[lev], *rho_eta0_mf[lev], *rho_eta1_mf[lev], (species.on ? species.mf[lev].get() : nullptr));
         elastic.FillGhosts(lev, geom[lev], time);
+        if (radial_bc && radial_cobasis) RadialCobasisGhostFill(lev);
     }
 
     // ------------------------------------------------------------
@@ -8325,6 +8530,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox(); // DOMAIN ONLY
 
         auto rho_eta0 = rho_eta0_mf[lev]->array(mfi);
@@ -8359,6 +8565,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
         for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
         {
+            if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
             const amrex::Box &bx = mfi.tilebox(); // DOMAIN ONLY
             auto phi      = embedded.phi_mf[lev]->array(mfi);
             auto M        = momentum_mf[lev]->array(mfi);
@@ -8430,6 +8637,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*velocity_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.tilebox(); // DOMAIN ONLY
 
         auto rho       = density_mf[lev]->array(mfi);
@@ -8909,6 +9117,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
         for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
         {
+            if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid (writes only its own fab)
             const amrex::Box &ghostbox = mfi.growntilebox(nghost);
             auto rho  = density_mf[lev]->array(mfi);
             auto rho0 = rho_eta0_mf[lev]->array(mfi);
@@ -8950,6 +9159,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
             for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
             {
+                if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid (writes only its own fab)
                 const amrex::Box &ghostbox = mfi.growntilebox(nghost);
                 auto eta   = eta_mf[lev]->array(mfi);
                 auto press = pressure_mf[lev]->array(mfi);
@@ -8988,6 +9198,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
             const int czl = clamp_lo[2], czh = clamp_hi[2];
             for (amrex::MFIter mfi(*rho_eta0_mf[lev], false); mfi.isValid(); ++mfi)
             {
+                if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid (writes only its own fab)
                 const amrex::Box &ghostNbox = mfi.growntilebox(nghost);
 
                 auto rho0 = rho_eta0_mf[lev]->array(mfi);
@@ -9052,6 +9263,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*eta_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &ghostbox = mfi.growntilebox(nghost);
 
         auto rho_eta0 = rho_eta0_mf[lev]->array(mfi);
@@ -9090,6 +9302,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*velocity_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &ghostbox = mfi.growntilebox(nghost);
 
         // Capillary-energy closure inputs (see Hydro2.H).
@@ -9227,6 +9440,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*density_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &ghostbox = mfi.growntilebox(nghost);
 
         auto rho_eta0 = rho_eta0_mf[lev]->array(mfi);
@@ -9377,6 +9591,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*density_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &ghostbox = mfi.growntilebox(nghost);
 
         auto rho = density_mf[lev]->array(mfi);
@@ -9396,6 +9611,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
     for (amrex::MFIter mfi(*density_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &ghostbox = mfi.growntilebox(nghost);
 
         auto rho_eta0 = rho_eta0_mf[lev]->array(mfi);
@@ -9562,6 +9778,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 #endif
         for (amrex::MFIter mfi(*density_mf[lev], HydroTiling()); mfi.isValid(); ++mfi)
         {
+            if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
             const amrex::Box &ghostbox = mfi.growntilebox(nghost);
             auto rho = density_mf[lev]->const_array(mfi);
             auto M = momentum_mf[lev]->const_array(mfi);
@@ -10001,7 +10218,8 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
     BL_PROFILE("Integrator::Hydro2::SubcycleBulkViscous");
     StepDiagTimer _sd_sub(stepdiag.sub[0]);
     if (!visc_subcycle) return;
-    if (mu0 == 0.0 && mu1 == 0.0 && mu0_b == 0.0 && mu1_b == 0.0) return;
+    const int esv = elastic.on && elastic.visc_on, esv_ph = elastic.sp_ph;     // [2026-12-16] per-species viscosity
+    if (mu0 == 0.0 && mu1 == 0.0 && mu0_b == 0.0 && mu1_b == 0.0 && !esv) return;
     if (!(dt > 0.0)) return;
 
     const Set::Scalar *DX = geom[lev].CellSize();
@@ -10016,6 +10234,13 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
         dmu_de = (m0 - m1);
         return e_raw * m0 + (1.0 - e_raw) * m1;
     };
+    // ... of a cell: with elastic.visc.on the species phase takes its species-weighted viscosity (Hydro2_Solid.H)
+    auto mu_cell = [=] AMREX_GPU_DEVICE(const amrex::Array4<const Set::Scalar> &sp, int a, int b, int c, Set::Scalar e_raw) -> Set::Scalar {
+        Set::Scalar d_;
+        if (!esv) return mu_of(e_raw, d_);
+        const Set::Scalar mp = elastic.phaseVisc(sp, a, b, c, esv_ph ? m1 : m0);
+        return esv_ph ? e_raw * m0 + (1.0 - e_raw) * mp : e_raw * mp + (1.0 - e_raw) * m1;
+    };
 
     // ---- stability bound -> number of sub-steps ----------------------------
     Set::Scalar nuL = 0.0;
@@ -10027,9 +10252,9 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
             const amrex::Box &bx = mfi.validbox();
             auto eta = eta_mf[lev]->const_array(mfi);
             auto rho = density_mf[lev]->const_array(mfi);
+            amrex::Array4<const Set::Scalar> sp; if (esv) sp = species.mf[lev]->const_array(mfi);
             rop.eval(bx, rdat, [=] AMREX_GPU_DEVICE(int i, int j, int k) -> amrex::GpuTuple<Set::Scalar> {
-                Set::Scalar dm;
-                Set::Scalar mu = mu_of(eta(i, j, k), dm);
+                Set::Scalar mu = mu_cell(sp, i, j, k, eta(i, j, k));
                 Set::Scalar lam = eta(i, j, k) * l0 + (1.0 - eta(i, j, k)) * l1;
                 if (fflux)   // flux form: the largest face viscosity of the cell sets its diffusion rate
                 {
@@ -10039,8 +10264,7 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
                         for (int sg = -1; sg <= 1; sg += 2)
                         {
                             const int a = i + (q == 0 ? sg : 0), b = j + (q == 1 ? sg : 0), c = k + (q == 2 ? sg : 0);
-                            Set::Scalar d2;
-                            const Set::Scalar mn = mu_of(eta(a, b, c), d2);
+                            const Set::Scalar mn = mu_cell(sp, a, b, c, eta(a, b, c));
                             const Set::Scalar ln = eta(a, b, c) * l0 + (1.0 - eta(a, b, c)) * l1;
                             mu  = std::max(mu, HarmonicMean(mc, mn));
                             lam = std::max(lam, std::abs(HarmonicMean(lc, ln)));
@@ -10102,11 +10326,11 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
                 auto eta = eta_mf[lev]->const_array(mfi);
                 auto U = Uv.array(mfi);
                 auto W = Mu.array(mfi);
+                amrex::Array4<const Set::Scalar> sp; if (esv) sp = species.mf[lev]->const_array(mfi);
                 amrex::ParallelFor(gb, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
                     const Set::Scalar rc = std::max(rho(i, j, k), sm);
                     for (int d = 0; d < AMREX_SPACEDIM; ++d) U(i, j, k, d) = M(i, j, k, d) / rc;
-                    Set::Scalar dm;
-                    W(i, j, k, 0) = mu_of(eta(i, j, k), dm);
+                    W(i, j, k, 0) = mu_cell(sp, i, j, k, eta(i, j, k));
                     W(i, j, k, 1) = eta(i, j, k) * l0 + (1.0 - eta(i, j, k)) * l1;
                 });
             }
@@ -11500,6 +11724,102 @@ void Hydro2::RadialGhostFill(int lev, amrex::MultiFab &mf, bool is_vector)
     }
 }
 
+// RadialCobasisGhostFill(): elastic.radial_cobasis = 1 (2026-12-16).  The cobasis of a radially symmetric deformation
+// of an isotropic body is E = a(r) n n + b(r) (I - n n), n = x/r (E = alpha^(1/3) grad X with X = R(r) n), plus
+// E_zz = c(r) in 2D (plane strain, cylindrical).  a, b (, c) are read off the axis row (j = k = 0), and EVERY ghost
+// cell of the level (RADIAL faces, the symmetry planes and the far end) gets E at its own radius, by the clipped
+// cubic of RadialGhostFill.  Transverse faces then carry S_xy = (S_rr - S_tt) sin(2 theta)/2, which is what puts the
+// hoop part (D-1)(S_rr - S_tt)/r of div S into the radial momentum.  Single level (the deforming solid is).
+void Hydro2::RadialCobasisGhostFill(int lev)
+{
+    BL_PROFILE("Integrator::Hydro2::RadialCobasisGhostFill");
+    amrex::MultiFab &mf = *elastic.ebasis_mf[lev];
+    const amrex::Box dom = geom[lev].Domain();
+    const Set::Scalar *DX = geom[lev].CellSize();
+    const int ilo = dom.smallEnd(0), nx = dom.length(0), jax = dom.smallEnd(1);
+    const int kax = (AMREX_SPACEDIM == 3) ? dom.smallEnd(2) : 0;
+    const int nc = (AMREX_SPACEDIM == 3) ? 2 : 3;
+    const Set::Scalar y0 = 0.5 * DX[1];
+    const Set::Scalar z0 = (AMREX_SPACEDIM == 3) ? 0.5 * DX[2] : 0.0;
+    const Set::Scalar off2 = y0 * y0 + z0 * z0;
+    std::vector<Set::Scalar> prof((size_t)nx * nc, 0.0), wv((size_t)nx, 0.0);
+    for (amrex::MFIter mfi(mf, false); mfi.isValid(); ++mfi)
+    {
+        const amrex::Box &vb = mfi.validbox();
+        if (jax < vb.smallEnd(1) || jax > vb.bigEnd(1)) continue;
+#if AMREX_SPACEDIM == 3
+        if (kax < vb.smallEnd(2) || kax > vb.bigEnd(2)) continue;
+#endif
+        auto eb = mf.const_array(mfi);
+        for (int i = vb.smallEnd(0); i <= vb.bigEnd(0); ++i)
+        {
+            const int ii = i - ilo;
+            const Set::Scalar x = (ii + 0.5) * DX[0], r = std::sqrt(x * x + off2);
+            const Set::Scalar n[3] = {x / r, y0 / r, z0 / r};
+            Set::Scalar Em[3][3];
+            ElasticSolid::load(eb, i, jax, kax, Em);
+            Set::Scalar arr = 0.0, tr = 0.0;
+            for (int b = 0; b < 3; ++b) { tr += Em[b][b]; for (int c = 0; c < 3; ++c) arr += n[b] * Em[b][c] * n[c]; }
+            prof[(size_t)ii * nc + 0] += arr;
+#if AMREX_SPACEDIM == 3
+            prof[(size_t)ii * nc + 1] += 0.5 * (tr - arr);
+#else
+            prof[(size_t)ii * nc + 1] += tr - Em[2][2] - arr;      // in-plane hoop part t.E.t
+            prof[(size_t)ii * nc + 2] += Em[2][2];
+#endif
+            wv[ii] += 1.0;
+        }
+    }
+    amrex::ParallelDescriptor::ReduceRealSum(prof.data(), (int)prof.size());
+    amrex::ParallelDescriptor::ReduceRealSum(wv.data(), (int)wv.size());
+    for (int ii = 0; ii < nx; ++ii)
+        if (wv[ii] > 0.0) for (int n = 0; n < nc; ++n) prof[(size_t)ii * nc + n] /= wv[ii];
+    auto sample = [&](int n, Set::Scalar r) -> Set::Scalar {      // as in RadialGhostFill
+        const Set::Scalar xe = std::sqrt(std::max(r * r - off2, 0.0));
+        const Set::Scalar s = xe / DX[0] - 0.5;
+        if (s >= (Set::Scalar)(nx - 1)) return prof[(size_t)(nx - 1) * nc + n];
+        const int i0 = (int)std::floor(s);
+        const Set::Scalar t = s - i0;
+        auto at = [&](int i) -> Set::Scalar {
+            if (i < 0) i = -1 - i;
+            if (i > nx - 1) i = nx - 1;
+            return prof[(size_t)i * nc + n];
+        };
+        const Set::Scalar fm = at(i0 - 1), f0 = at(i0), f1 = at(i0 + 1), f2 = at(i0 + 2);
+        const Set::Scalar v = -t * (t - 1.0) * (t - 2.0) / 6.0 * fm
+                            + (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0 * f0
+                            - (t + 1.0) * t * (t - 2.0) / 2.0 * f1
+                            + (t + 1.0) * t * (t - 1.0) / 6.0 * f2;
+        return std::min(std::max(v, std::min(f0, f1)), std::max(f0, f1));
+    };
+    for (amrex::MFIter mfi(mf, false); mfi.isValid(); ++mfi)
+    {
+        const amrex::Box fb = mf[mfi].box();
+        auto eb = mf.array(mfi);
+        amrex::LoopOnCpu(fb, [&](int i, int j, int k) {
+            if (dom.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) return;
+            const Set::Scalar x = (i - ilo + 0.5) * DX[0];
+            const Set::Scalar y = (j - jax + 0.5) * DX[1];
+#if AMREX_SPACEDIM == 3
+            const Set::Scalar z = (k - kax + 0.5) * DX[2];
+#else
+            const Set::Scalar z = 0.0;
+#endif
+            const Set::Scalar r = std::max(std::sqrt(x * x + y * y + z * z), 1.0e-300);
+            const Set::Scalar n[3] = {x / r, y / r, z / r};
+            const Set::Scalar a = sample(0, r), b = sample(1, r);
+#if AMREX_SPACEDIM == 3
+            for (int p = 0; p < 3; ++p)
+                for (int q = 0; q < 3; ++q) eb(i, j, k, 3 * p + q) = ((p == q) ? b : 0.0) + (a - b) * n[p] * n[q];
+#else
+            eb(i, j, k, 0) = b + (a - b) * n[0] * n[0]; eb(i, j, k, 1) = (a - b) * n[0] * n[1];
+            eb(i, j, k, 2) = (a - b) * n[1] * n[0];     eb(i, j, k, 3) = b + (a - b) * n[1] * n[1];
+            eb(i, j, k, 4) = sample(2, r);
+#endif
+        });
+    }
+}
+
 // RadialGhostFillLocal(): radial.ghost_fill = 1 (2026-11-24).
 //
 // Why: RadialGhostFill fills every ghost outside a RADIAL face from the
@@ -12164,6 +12484,7 @@ void Hydro2::RelaxAndReinit(int lev)
 
     for (amrex::MFIter mfi(*eta_mf[lev], false); mfi.isValid(); ++mfi)
     {
+        if (cutsolid.Skip(lev, mfi)) continue;   // [2026-12-16] CutSolid deep solid
         const amrex::Box &bx = mfi.validbox();
         amrex::Array4<const Set::Scalar> Jarr = use_jump ? jump_mf->const_array(mfi)
                                                          : amrex::Array4<const Set::Scalar>{};
@@ -14062,6 +14383,250 @@ void Hydro2::GasLedger(int lev, const char *where, Set::Scalar time)
         Util::Message(INFO, out);
         seg.clear();
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// [2026-12-16] SONOPORATION DIAGNOSTICS (sonopor.on; see Hydro2_Sonoporation.H).  Reads the state, writes only
+// sonopor.mf: the solution is untouched.  Called at the end of Advance (time = t + dt) and of Initialize.
+// ---------------------------------------------------------------------------------------------------------------------
+void Hydro2::ComputeSonoporation(int lev, Set::Scalar time)
+{
+    BL_PROFILE("Integrator::Hydro2::ComputeSonoporation");
+    if (!sonopor.on) return;
+    const Sonoporation &so = sonopor;
+    if (so.target == 3 && !embedded.apply) Util::Abort(INFO, "sonopor.target = solid needs apply_embedded_solid = 1");
+    const bool sharp = ((so.target == 3) && embedded.wall_flux) || so.target == 4;
+    const amrex::Box domain = geom[lev].Domain();
+    const Set::Scalar hw = (embedded.visc_mirror == 0) ? 1.0 : 0.5;   // no-slip plane distance / dx (sharp solid)
+    const Set::Scalar *DX = geom[lev].CellSize();
+    Set::Scalar dV = 1.0;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) dV *= DX[d];
+    const Set::Scalar m0v = mu0, m1v = mu1, l0v = mu0_b, l1v = mu1_b;
+    const int tg = so.target, spi = so.sp_idx, sph = so.sp_phase;
+    const int c0 = (sph == 0) ? 0 : species.n0, nsp = (sph == 0) ? species.n0 : species.n1;
+    const bool rref = species.on && species.has_pi[sph];
+    const bool kin_on = elastic.on && !sharp && tg < 3;
+    const int kph = (tg == 2) ? sph : std::min(tg, 1);       // phase that carries the target material
+    for (amrex::MFIter mfi(*sonopor.mf[lev], false); mfi.isValid(); ++mfi)
+    {
+        const amrex::Box &bx = mfi.validbox();
+        auto s   = sonopor.mf[lev]->array(mfi);
+        auto eta = eta_mf[lev]->const_array(mfi);
+        auto vel = velocity_mf[lev]->const_array(mfi);
+        auto p   = pressure_mf[lev]->const_array(mfi);
+        auto r0  = rho_eta0_mf[lev]->const_array(mfi);
+        auto r1  = rho_eta1_mf[lev]->const_array(mfi);
+        amrex::Array4<const Set::Scalar> sp, eb, phi, sM, sd0, sd1;
+        if (species.on) sp = species.mf[lev]->const_array(mfi);
+        if (elastic.on) eb = elastic.ebasis_mf[lev]->const_array(mfi);
+        if (embedded.apply)
+        {
+            phi = embedded.phi_mf[lev]->const_array(mfi);
+            sM  = embedded.momentum_mf[lev]->const_array(mfi);
+            sd0 = embedded.density0_mf[lev]->const_array(mfi);
+            sd1 = embedded.density1_mf[lev]->const_array(mfi);
+        }
+        // target fraction f
+        auto F = [&](int a, int b, int c) -> Set::Scalar {
+            const Set::Scalar e = std::min(std::max(eta(a, b, c), 0.0), 1.0);
+            if (tg == 0) return e;
+            if (tg == 1) return 1.0 - e;
+            if (tg == 3) return 1.0 - std::min(std::max(phi(a, b, c), 0.0), 1.0);
+            Set::Scalar num = 0.0, den = 0.0;
+            for (int q = 0; q < nsp; ++q)
+            {
+                const Set::Scalar m = std::max(sp(a, b, c, c0 + q), 0.0), v = rref ? m / species.srho[c0 + q] : m;
+                den += v; if (c0 + q == spi) num = v;
+            }
+            return (den > 0.0 ? num / den : 0.0) * (sph == 0 ? e : 1.0 - e);
+        };
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) {
+            for (int c : {(int)Sonoporation::SURF, (int)Sonoporation::SHEAR, (int)Sonoporation::TN, (int)Sonoporation::GRATE,
+                          (int)Sonoporation::TENSION, (int)Sonoporation::DAAH, (int)Sonoporation::DAAK}) s(i, j, k, c) = 0.0;
+            const Set::Scalar e = std::min(std::max(eta(i, j, k), 0.0), 1.0);
+            const Set::Scalar mu = e * m0v + (1.0 - e) * m1v, lam = e * l0v + (1.0 - e) * l1v;
+            Set::Scalar L[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, n[3] = {0, 0, 0}, S[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+            Set::Scalar shear = 0.0, tnv = 0.0, G = 0.0, surf = 0.0, daak = 0.0;
+            bool kin = false;
+            if (!sharp)
+            {
+                const Set::Scalar f = F(i, j, k);
+                if (f < so.band_lo || f > so.band_hi) return;
+                Set::Scalar gn = 0.0;
+                for (int d = 0; d < AMREX_SPACEDIM; ++d)
+                {
+                    const int a = (d == 0), b = (d == 1), c = (d == 2);
+                    if (so.normal_iso)   // 1-2-1 smoothed across d: ~3x smaller direction error at eps ~ 1.5 dx (S1-b)
+                    {
+                        Set::Scalar acc = 0.0, wsum = 0.0;
+                        const int t1 = (d + 1) % AMREX_SPACEDIM, t2 = (AMREX_SPACEDIM == 3) ? (d + 2) % 3 : -1;
+                        for (int p1 = -1; p1 <= 1; ++p1)
+                            for (int p2 = (t2 < 0 ? 0 : -1); p2 <= (t2 < 0 ? 0 : 1); ++p2)
+                            {
+                                const Set::Scalar wt = (2 - std::abs(p1)) * (t2 < 0 ? 1 : 2 - std::abs(p2));
+                                int o[3] = {0, 0, 0}; o[t1] += p1; if (t2 >= 0) o[t2] += p2;
+                                acc += wt * (F(i + a + o[0], j + b + o[1], k + c + o[2]) - F(i - a + o[0], j - b + o[1], k - c + o[2]));
+                                wsum += wt;
+                            }
+                        n[d] = acc / (wsum * 2.0 * DX[d]);
+                    }
+                    else n[d] = (F(i + a, j + b, k + c) - F(i - a, j - b, k - c)) / (2.0 * DX[d]);
+                    gn += n[d] * n[d];
+                    for (int r = 0; r < AMREX_SPACEDIM; ++r)
+                        L[r][d] = (vel(i + a, j + b, k + c, r) - vel(i - a, j - b, k - c, r)) / (2.0 * DX[d]);
+                }
+                gn = std::sqrt(gn);
+                if (!(gn > 0.0)) return;
+                for (int d = 0; d < 3; ++d) n[d] /= gn;
+                surf = gn * dV;
+                Set::Scalar Em[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+                ElasticSolid::Mat M = elastic.baseMat();
+                if (elastic.on) { ElasticSolid::load(eb, i, j, k, Em); M = elastic.matAt(sp, i, j, k); }
+                if (elastic.on && so.include_elastic) { Set::Scalar W; ElasticSolid::stress(M, Em, r0(i, j, k), r1(i, j, k), S, W); }
+                Sonoporation::Traction(L, n, mu, lam, S, shear, tnv, G);
+                if (kin_on && f >= so.kin_fmin && M.mu[kph] > 0.0)
+                {
+                    const Set::Scalar al = (kph == 0) ? e : 1.0 - e, mk = (kph == 0) ? r0(i, j, k) : r1(i, j, k);
+                    if (al > 1.0e-6 && mk > 0.0)
+                    {
+                        const Set::Scalar J = so.volumetric ? M.rho0[kph] / (mk / al) : 1.0;
+                        daak = Sonoporation::ArealStretch(Em, n, J) - 1.0;
+                        kin = true;
+                    }
+                }
+            }
+            else
+            {
+                // sharp wall face (into-fluid normal -sg e_q, wall velocity uw): one-sided 2nd-order du/dn
+                // sonopor.wall_stencil = 1 (default): the solver's own face gradient (u1 - uw)/h1, h1 = distance of the
+                // no-slip plane (dx/2: on the face; dx with solid.visc_mirror = 0), i.e. the momentum flux it applies;
+                // 2: one-sided 2nd order (9 d1 - d2)/(3 dx) about the face (S1-a: biased by the solver's near-wall error)
+                auto wallface = [&](int q, int sg, const Set::Scalar uw[3], bool two, Set::Scalar h1) {
+                    const int a = (q == 0) * sg, b = (q == 1) * sg, c = (q == 2) * sg;
+                    Set::Scalar ar = 1.0;
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) if (d != q) ar *= DX[d];
+                    surf += ar;
+                    Set::Scalar Lf[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, nf[3] = {0, 0, 0};
+                    nf[q] = -sg;
+                    for (int r = 0; r < AMREX_SPACEDIM; ++r)
+                    {
+                        const Set::Scalar d1 = vel(i, j, k, r) - uw[r], d2 = vel(i - a, j - b, k - c, r) - uw[r];
+                        const Set::Scalar dudn = (so.wall_stencil == 2 && two) ? (9.0 * d1 - d2) / (3.0 * DX[q]) : d1 / (h1 * DX[q]);
+                        for (int d = 0; d < 3; ++d) Lf[r][d] = dudn * nf[d];
+                    }
+                    Set::Scalar sh, tv, Gf;
+                    Sonoporation::Traction(Lf, nf, mu, lam, S, sh, tv, Gf);
+                    if (sh >= shear) { shear = sh; tnv = tv; G = Gf; }
+                };
+                if (tg == 4)
+                {
+                    // domain face sonopor.wall: wall velocity = face value of the ghost/interior pair (Dirichlet at
+                    // the face: ghost = 2 u_w - u_c; a slip face gives u_w = u_c, i.e. no wall shear)
+                    const int q = so.wall_dir, sg = so.wall_side;
+                    const int ijk[3] = {i, j, k};
+                    const int edge = (sg < 0) ? domain.smallEnd(q) : domain.bigEnd(q);
+                    if (ijk[q] != edge) return;
+                    const int a = (q == 0) * sg, b = (q == 1) * sg, c = (q == 2) * sg;
+                    Set::Scalar uw[3] = {0, 0, 0};
+                    for (int r = 0; r < AMREX_SPACEDIM; ++r) uw[r] = 0.5 * (vel(i, j, k, r) + vel(i + a, j + b, k + c, r));
+                    wallface(q, sg, uw, domain.length(q) > 1, 0.5);
+                }
+                else
+                {
+                    // sharp embedded wall: every solid face neighbour of a fluid cell
+                    if (phi(i, j, k) < 0.5) return;
+                    for (int q = 0; q < AMREX_SPACEDIM; ++q)
+                        for (int sg = -1; sg <= 1; sg += 2)
+                        {
+                            const int a = (q == 0) * sg, b = (q == 1) * sg, c = (q == 2) * sg;
+                            if (phi(i + a, j + b, k + c) >= 0.5) continue;
+                            const Set::Scalar rs = std::max(sd0(i + a, j + b, k + c) + sd1(i + a, j + b, k + c), 1.0e-300);
+                            Set::Scalar uw[3] = {0, 0, 0};
+                            for (int r = 0; r < AMREX_SPACEDIM; ++r) uw[r] = sM(i + a, j + b, k + c, r) / rs;
+                            wallface(q, sg, uw, phi(i - a, j - b, k - c) >= 0.5, hw);
+                        }
+                }
+                if (!(surf > 0.0)) return;
+            }
+            s(i, j, k, Sonoporation::SURF) = surf;
+            s(i, j, k, Sonoporation::SHEAR) = shear;
+            s(i, j, k, Sonoporation::TN) = -p(i, j, k) + tnv;
+            s(i, j, k, Sonoporation::GRATE) = G;
+            s(i, j, k, Sonoporation::TENSION) = mu * G * so.R_cell;
+            s(i, j, k, Sonoporation::DAAH) = mu * G * so.R_cell / so.K_A;
+            s(i, j, k, Sonoporation::DAAK) = daak;
+            so.Update(s, i, j, k, time, kin);
+        });
+    }
+    sonopor_time = time;
+}
+
+// [2026-12-16] per-step log of the global surface maxima (coarse cells under a finer level are masked)
+void Hydro2::SonoporationLog(int step)
+{
+    if (!sonopor.on || sonopor.log_int <= 0 || ((step + 1) % sonopor.log_int) != 0) return;
+    const Set::Scalar crit_s = sonopor.ShearCrit(), crit_a = sonopor.strain_crit;
+    // max: shear, shear_max, tn, tension, dAA_hyd, dAA_kin, dAA_kin_max, -tn (-> min tn), -dAA_kin (-> min)
+    std::vector<Set::Scalar> mx(9, -1.0e300);
+    // sum: surface, A(shear now), A(hyd now), A(kin now), A(shear ever), A(hyd ever), A(kin ever)
+    std::vector<Set::Scalar> sm(7, 0.0);
+    for (int lev = 0; lev <= finest_level; ++lev)
+    {
+        std::unique_ptr<amrex::iMultiFab> fmask;
+        if (lev < finest_level)
+            fmask.reset(new amrex::iMultiFab(amrex::makeFineMask(grids[lev], dmap[lev], grids[lev + 1], refRatio(lev), 0, 1)));
+        for (amrex::MFIter mfi(*sonopor.mf[lev], false); mfi.isValid(); ++mfi)
+        {
+            auto s = sonopor.mf[lev]->const_array(mfi);
+            amrex::Array4<const int> fm; if (fmask) fm = fmask->const_array(mfi);
+            amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) {
+                if (fmask && fm(i, j, k)) return;
+                const Set::Scalar a = s(i, j, k, Sonoporation::SURF);
+                if (!(a > 0.0)) return;
+                const int fl = (int)std::lround(s(i, j, k, Sonoporation::FLAG));
+                const bool kin = fl & 16;
+                mx[0] = std::max(mx[0], s(i, j, k, Sonoporation::SHEAR));
+                mx[1] = std::max(mx[1], s(i, j, k, Sonoporation::SHEAR_MAX));
+                mx[2] = std::max(mx[2], s(i, j, k, Sonoporation::TN));
+                mx[3] = std::max(mx[3], s(i, j, k, Sonoporation::TENSION));
+                mx[4] = std::max(mx[4], s(i, j, k, Sonoporation::DAAH));
+                if (kin)
+                {
+                    mx[5] = std::max(mx[5], s(i, j, k, Sonoporation::DAAK));
+                    mx[6] = std::max(mx[6], s(i, j, k, Sonoporation::DAAK_MAX));
+                    mx[8] = std::max(mx[8], -s(i, j, k, Sonoporation::DAAK));
+                }
+                mx[7] = std::max(mx[7], -s(i, j, k, Sonoporation::TN));
+                sm[0] += a;
+                if (s(i, j, k, Sonoporation::SHEAR) >= crit_s) sm[1] += a;
+                if (s(i, j, k, Sonoporation::DAAH) >= crit_a) sm[2] += a;
+                if (kin && s(i, j, k, Sonoporation::DAAK) >= crit_a) sm[3] += a;
+                if (fl & 1) sm[4] += a;
+                if (fl & 2) sm[5] += a;
+                if (fl & 4) sm[6] += a;
+            });
+        }
+    }
+    amrex::ParallelDescriptor::ReduceRealMax(mx.data(), (int)mx.size());
+    amrex::ParallelDescriptor::ReduceRealSum(sm.data(), (int)sm.size());
+    if (!amrex::ParallelDescriptor::IOProcessor()) return;
+    static bool header = false;
+    std::ofstream fo(plot_file + "_sonopor.dat", std::ios::app);
+    if (!header)
+    {
+        fo << "# sonopor log [2026-12-16]: shear_crit = " << crit_s << " Pa, areal_strain_crit = " << crit_a
+           << ", R_cell = " << sonopor.R_cell << ", K_A = " << sonopor.K_A << " (A_* = surface measure, m^(d-1))\n"
+           << "# step time surf shear shear_runmax tn_max tn_min tension_max dAA_hyd_max dAA_kin_max dAA_kin_min"
+              " dAA_kin_runmax A_shear_now A_hyd_now A_kin_now A_shear_ever A_hyd_ever A_kin_ever\n";
+        header = true;
+    }
+    auto g = [](Set::Scalar v) { return v > -1.0e299 ? v : 0.0; };
+    char b[64];
+    fo << step + 1;
+    for (Set::Scalar v : {sonopor_time, sm[0], g(mx[0]), g(mx[1]), g(mx[2]), 0.0 - g(mx[7]), g(mx[3]), g(mx[4]), g(mx[5]),
+                          0.0 - g(mx[8]), g(mx[6]), sm[1], sm[2], sm[3], sm[4], sm[5], sm[6]})
+    { snprintf(b, 64, " %.10e", v); fo << b; }
+    fo << "\n";
 }
 
 } // end of Integrator namespace

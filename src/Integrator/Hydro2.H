@@ -3,12 +3,14 @@
 
 #include "Integrator/Integrator.H"
 #include "Integrator/EmbeddedSolid.H"
+#include "Integrator/CutSolid.H"
 #include "Integrator/Hydro2_Solid.H"
 #include "Integrator/Ablation.H"
 #include "Integrator/Hydro2_PhaseChange.H"
 #include "Integrator/Hydro2_Species.H"
 #include "Integrator/Hydro2_Chem.H"
 #include "Integrator/Hydro2_Energetic.H"
+#include "Integrator/Hydro2_Sonoporation.H"
 #include "IO/ParmParse.H"
 #include <AMReX_Utility.H>
 
@@ -191,6 +193,7 @@ protected:
     void SubcycleConduction(int lev, Set::Scalar time, Set::Scalar dt);
     void RadialGhostFill(int lev, amrex::MultiFab &mf, bool is_vector);
     void RadialGhostFillLocal(int lev, amrex::MultiFab &mf, bool is_vector);
+    void RadialCobasisGhostFill(int lev);
     // Fickian species diffusion inside one phase (species.diffusion = 1), operator-split once per step.
     void DiffuseSpecies(int lev, Set::Scalar time, Set::Scalar dt);
 
@@ -421,6 +424,9 @@ protected:
     // implementation: phi is set from its IC and never evolved.
     // All embedded-solid state + per-cell wall physics is consolidated here.
     EmbeddedSolid embedded;
+    // [2026-12-16] NON-SOLVED solid (cutsolid.on, default 0): deep-solid boxes of the sharp wall skip all work.  See CutSolid.H.
+    CutSolid cutsolid;
+    amrex::DistributionMapping MakeDistributionMap(int lev, amrex::BoxArray const& ba) override;   // [2026-12-16] cutsolid.balance
     // DEFORMING (hyperelastic) SOLID PHASE, Favrie-Gavrilyuk-Saurel 2009.  Default
     // off (elastic.on = 0); all of it lives in Hydro2_Solid.H.
     ElasticSolid elastic;
@@ -447,6 +453,11 @@ protected:
     int entropy_on = 0;
     Set::Field<Set::Scalar> entropy_mf;
     void ComputeEntropy(int lev);
+    // [2026-12-16] SONOPORATION DIAGNOSTICS (sonopor.on, default 0; plot / log only).  See Hydro2_Sonoporation.H.
+    Sonoporation sonopor;
+    Set::Scalar sonopor_time = 0.0;
+    void ComputeSonoporation(int lev, Set::Scalar time);
+    void SonoporationLog(int step);
 protected:
 
     int n_step = 0;
@@ -944,6 +955,9 @@ protected:
     // radial.ghost_fill (2026-11-24): 0 = axis-row profile (RadialGhostFill, default);
     // 1 = local same-radius mirror (RadialGhostFillLocal).  See RadialGhostFillLocal.
     int radial_ghost_fill = 0;
+    // elastic.radial_cobasis (2026-12-16): 1 = cobasis ghosts of a RADIAL slab from the radial / hoop parts of the
+    // axis-row cobasis (RadialCobasisGhostFill); 0 = the solid's zero-gradient BC (loses half the hoop stress).
+    int radial_cobasis = 0;
     // Faces whose edge cells use central stencils: symmetry faces and radial
     // faces, whose ghosts are both exact.
     bool cen_face_lo[3] = {false, false, false};

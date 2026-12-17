@@ -1,0 +1,123 @@
+# ============================================================================
+# FlowElasticSolid / D1-a  strain-threshold damage, homogeneous pre-stretch  [2026-12-16]
+#
+# A periodic box of liver-like tissue (phase 0; G 1.8 kPa, ultimate true strain 0.38, Mancia et al.
+# 2019 PMB Table 1) at rest, pre-stretched uniformly through elastic.cobasis.ic:
+#     F = [[l1, g, 0], [0, l2, 0], [0, 0, l3]]   (cobasis e = F^-1:  e^1 = (1/l1, -g/(l1 l2)), e^2 = (0, 1/l2), e^3_z = 1/l3)
+# The isochoric Hencky von Mises strain eps_eq = sqrt(2/3 dev h:dev h), h = (1/2) ln B, is known in closed form:
+#     uniaxial l1 = L, l2 = l3 = L^-1/2:  eps_eq = ln L;   simple shear (l = 1, g):  eps_eq = (2/sqrt 3) ln(g/2 + sqrt(1 + g^2/4)).
+# d must flip 0 -> 1 after the first step iff eps_eq >= elastic.damage.strain0; total energy is unchanged and the
+# released W reappears as internal energy (dp = (gamma - 1) W).
+# Check: python3 reference/tissue_damage_homogeneous.py <run dirs ...>
+# ============================================================================
+plot_file = ./output_TissueDamage_Homogeneous
+
+Riemann_Solver.type = hllc_elastic
+Limiter.type        = minmod
+nghost = 4
+integration.type    = RungeKutta
+integration.rk.type = 3
+
+elastic.on      = 1
+elastic.mu0     = 1800.0     # liver (Mancia 2019 Table 1)
+elastic.rhoref0 = 1060.0
+elastic.damage.on      = 1
+elastic.damage.strain0 = 0.38
+elastic.cobasis.ic.type = expression
+elastic.cobasis.ic.expression.constant.l1 = 1.0
+elastic.cobasis.ic.expression.constant.l2 = 1.0
+elastic.cobasis.ic.expression.constant.l3 = 1.0
+elastic.cobasis.ic.expression.constant.g  = 0.0
+elastic.cobasis.ic.expression.region0 = "1.0/l1"
+elastic.cobasis.ic.expression.region1 = "-g/(l1*l2)"
+elastic.cobasis.ic.expression.region2 = "0.0"
+elastic.cobasis.ic.expression.region3 = "1.0/l2"
+elastic.cobasis.ic.expression.region4 = "1.0/l3"
+
+eta.ic.type = constant
+eta.ic.constant.value = 0.999999
+epsilon = 1.0e-4
+
+amr.plot_int = 1
+amr.max_level = 0
+amr.max_grid_size = 500000
+amr.blocking_factor = 2
+amr.n_cell = 8 8
+geometry.prob_lo = 0.0 0.0 0.0
+geometry.prob_hi = 1.0e-3 1.0e-3 0.0
+geometry.is_periodic = 1 1 0
+
+timestep  = 1.0e-8
+stop_time = 3.0e-8
+
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0
+q.ic.type = constant
+q.ic.constant.value = 0.0
+
+cfl   = 0.4
+
+# tissue: stiffened gas with c = 1577 m/s at rho 1060 (gamma 4.4, p_inf 6.0e8)
+eos0.gamma = 4.4
+eos0.p0 = 6.0e8
+eos0.cp = 4186.0
+eos0.cv = 1781.0
+eos1.gamma = 1.4
+eos1.p0 = 0.0
+eos1.cp = 1000.0
+eos1.cv = 714.286
+
+mu0   = 0.0
+mu1   = 0.0
+sigma = 0.0
+pref = 0.0
+
+density0.ic.type = constant
+density0.ic.constant.value = 1060.0
+velocity0.ic.type = constant
+velocity0.ic.constant.value = 0.0 0.0
+pressure0.ic.type = constant
+pressure0.ic.constant.value = 1.0e5
+
+density1.ic.type = constant
+density1.ic.constant.value = 1.2
+velocity1.ic.type = constant
+velocity1.ic.constant.value = 0.0 0.0
+pressure1.ic.type = constant
+pressure1.ic.constant.value = 1.0e5
+
+density.bc.type.xhi = periodic
+density.bc.type.xlo = periodic
+density.bc.type.ylo = periodic
+density.bc.type.yhi = periodic
+energy.bc.type.xhi = periodic
+energy.bc.type.xlo = periodic
+energy.bc.type.ylo = periodic
+energy.bc.type.yhi = periodic
+momentum.bc.type.xhi = periodic periodic
+momentum.bc.type.xlo = periodic periodic
+momentum.bc.type.ylo = periodic periodic
+momentum.bc.type.yhi = periodic periodic
+
+eta_refinement_criterion   = 100000.1
+omega_refinement_criterion = 100000.1
+gradu_refinement_criterion = 100000.0
+rho_refinement_criterion   = 100000.0
+p_refinement_criterion     = 100000.0
+
+kappa_method = 1
+Dv = 0
+g = 0.0
+apply_surface_tension = 0
+apply_weight = 0
+apply_vaporization = 0
+reinit_max_iter = 50
+reinit_tolerance = 1e-6
+apply_ahe   = 1
+ahe.method  = 0
+cutoff = 1e-4
+
+eta.bc.type.xlo = periodic
+eta.bc.type.xhi = periodic
+eta.bc.type.ylo = periodic
+eta.bc.type.yhi = periodic
