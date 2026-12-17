@@ -95,19 +95,19 @@ def _interface(r, e):
 # =========================================================================================== #
 #  Figure
 # =========================================================================================== #
-def _panel(ax, t_disp, rg, Pm, Ri, norm, cmap):
+def _panel(ax, t_disp, rg, Pm, Ri, norm, cmap, xlim=(0.0, T_PAPER_END)):
     um = 1e6
     im = ax.pcolormesh(t_disp, rg * um, Pm.T, cmap=cmap, norm=norm, shading="nearest", rasterized=True)
     ax.plot(t_disp, Ri * um, "-", color="k", lw=1.2, label=r"Bubble interface ($\eta$ = 0.5)")
-    ax.set_xlim(0.0, T_PAPER_END)
+    ax.set_xlim(*xlim)
     full = np.where(np.all(np.isfinite(Pm), axis=0))[0]          # radii sampled in every frame
     ax.set_ylim(0.0, (rg[full[-1]] if len(full) else rg[-1]) * um)
     ax.set_ylabel(r"$r$  [µm]")
     return im
 
 
-def pressure_map(F, C, rmax, toff, out_stem, formats):
-    """toff [us]: display time = t_sim + toff for the simulation frames (includes --sim-shift)."""
+def pressure_map(F, C, rmax, toff, out_stem, formats, xlim=(0.0, T_PAPER_END)):
+    """toff [us]: display time = t_sim + toff for the simulation frames (includes --sim-shift); xlim: time axis [us]."""
     S = dict(cc.FIG); _apply_rc(S)
     um = 1e6
     t = np.array([f["t"] for f in F])
@@ -149,7 +149,7 @@ def pressure_map(F, C, rmax, toff, out_stem, formats):
     W = cc.WIDTH                                       # half-width paper figure, FIG text size
     fig, axs = plt.subplots(2, 1, figsize=(W, 4.2), sharex=True, constrained_layout=True)
     for ax, (key, _, _, title), lab in zip(axs, RAYS, "ab"):
-        im = _panel(ax, td, rg, M[key] / 1e3, I[key], norm, cmap)
+        im = _panel(ax, td, rg, M[key] / 1e3, I[key], norm, cmap, xlim)
         ax.set_title("(%s) %s" % (lab, title), loc="left", fontsize=S["label_size"], pad=3)
     # title, then the legend, then the panels: the title is the legend's title (one artist above the panels)
     fig.legend(*axs[0].get_legend_handles_labels(), loc="outside upper center", fontsize=S["legend_size"],
@@ -162,7 +162,7 @@ def pressure_map(F, C, rmax, toff, out_stem, formats):
     # compact: the jet side only
     key = RAYS[0][0]
     fig, ax = plt.subplots(figsize=(W, 2.3), constrained_layout=True)
-    im = _panel(ax, td, rg, M[key] / 1e3, I[key], norm, cmap)
+    im = _panel(ax, td, rg, M[key] / 1e3, I[key], norm, cmap, xlim)
     ax.set_xlabel("Time  [µs]")
     fig.legend(*ax.get_legend_handles_labels(), loc="outside upper center", fontsize=S["legend_size"],
                frameon=False,
@@ -194,6 +194,9 @@ def add_args(ap):
     g.add_argument("--ed3", default=None, metavar="P,P",
                    help="Extended Data Fig. 3 panels to draw (a, b_con, b_par, c; default: those within 3%% of the run R0)")
     g.add_argument("--pmap-rmax", type=float, default=4.0, metavar="N", help="pressure-map radius range in R0 (default 4)")
+    g.add_argument("--fig-register", choices=("wall", "centroid"), default="wall",
+                   help="Fig. 1 / V0076 comparisons: wall = lab frame, registered once, substrate fixed and the bubble "
+                        "migrating (default); centroid = every frame on the experimental bubble centre")
     import cattaneo_06_spectrum
     cattaneo_06_spectrum.add_args(g)
     import cattaneo_06_v0076
@@ -230,6 +233,8 @@ def radii(a, C, plotdir, figdir):
 
 def post(a, C, plotdir, figdir, sim, case_tag="hi"):
     geom = sim["geom"] if sim else (a.geom or cc.geometry(plotdir))
+    import cattaneo_06_fig1
+    cattaneo_06_fig1.F1["register"] = getattr(a, "fig_register", "wall")
     if not getattr(a, "no_spectrum", False):
         import cattaneo_06_spectrum
         cattaneo_06_spectrum.spectrum_figures(a, C, plotdir, figdir, case_tag)

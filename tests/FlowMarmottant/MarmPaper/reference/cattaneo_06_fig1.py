@@ -13,9 +13,13 @@ Outputs (<figdir>/<stem>..., one set per interface level, eta = 0.5 and eta = 0.
                  side_azim), the substrate drawn as a grey band at its height below the bubble.
   _fig1_overlay  2 x 6: the experimental frames with the outline (silhouette) of the same projected isosurface
                  drawn on top in red.
-Registration: each simulated frame is placed so that the centroid of its silhouette sits on the bubble centre
-found in that experimental frame (cattaneo2025_fig1cd.npz, ring template), i.e. position is matched and size and
-shape are what is compared; the scale is the experiment's (12 px/um), nothing is rescaled.
+Registration (F1 register):
+  "wall" (default)  lab frame, substrate fixed: ONE offset per strip (3.5-6.0 us, 9.5-12.0 us), placing the
+                    silhouette centroid of the strip's first simulated frame on the bubble centre of that experimental
+                    frame (cattaneo2025_fig1cd.npz, ring template); the later frames of the strip move with the
+                    simulated gas centroid, so the substrate stays put and the migration is compared too.
+  "centroid"        every frame on its own experimental bubble centre (position matched; size and shape compared).
+The scale is the experiment's (12 px/um), nothing is rescaled.
 Times: frame label t on the paper axis; the simulation frame used is the plotfile nearest to
 t_sim = t + exp_shift - sim_shift (06Exp: t - 1.57 + 0.25 us), within half the plot interval; a frame past the
 end of the run is left empty and says so.
@@ -42,7 +46,8 @@ F1 = dict(width=6.5, label_w=0.30, gap=0.035, group_gap=0.12, title_h=0.26, lege
           # Num. tiles: the shaded isosurface is drawn semi-transparent (every triangle, back faces included, far to
           # near) so structure inside the bubble (the re-entrant jet) shows through as darker, more-layered regions;
           # the silhouette is redrawn as a thin dark line so the outline stays crisp.  1 = opaque (old look).
-          surface_alpha=0.45, surface_edge="0.15", surface_edge_lw=0.5, surface_dpi=300)          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
+          surface_alpha=0.45, surface_edge="0.15", surface_edge_lw=0.5, surface_dpi=300,
+          register="wall", strips=((0, 6), (6, 12)))   # registration (docstring); frames registered together          # _fig1_overlay: outline rotated about its centroid [deg, + = counter-clockwise]
 
 
 
@@ -215,13 +220,42 @@ def _shift(E, k, fr, lv):
     return np.array([cx / ppu, size - cy / ppu]) - fr["lv"][lv]["c"]
 
 
-def _num_tile(ax, E, k, fr, lv, color, S, bar):
+def lab_disp(fr, ref, azim, flip):
+    """Screen displacement [um] of frame fr's gas centroid from frame ref's (side view at azim, z flipped if flip);
+    zero when a frame carries no centroid (frames parsed from rendered GIF EPS)."""
+    if fr.get("centre") is None or ref.get("centre") is None:
+        return np.zeros(2)
+    d = (np.asarray(fr["centre"], float) - np.asarray(ref["centre"], float)) * 1e6
+    _, side = _view(azim)
+    return np.array([d @ side, -d[2] if flip else d[2]])
+
+
+def shifts(E, frames, lv, register=None, flip=True):
+    """Screen offset of every frame (None without a surface): F1 register "wall" = one offset per strip from its
+    first frame with a surface, then the lab-frame centroid motion; "centroid" = _shift per frame."""
+    reg = register or F1["register"]
+    has = lambda k: frames[k] is not None and frames[k]["lv"].get(lv) is not None
+    out = [None] * len(frames)
+    if reg == "centroid":
+        return [_shift(E, k, frames[k], lv) if has(k) else None for k in range(len(frames))]
+    for k0, k1 in F1["strips"]:
+        ks = [k for k in range(k0, min(k1, len(frames))) if has(k)]
+        if not ks:
+            continue
+        r = ks[0]
+        s0 = _shift(E, r, frames[r], lv)
+        for k in ks:
+            out[k] = s0 + lab_disp(frames[k], frames[r], G.GIF["side_azim"], flip)
+    return out
+
+
+def _num_tile(ax, E, k, fr, lv, color, S, bar, sh=None):
     size = E["size_um"]
     ax.set_facecolor(F1["bg"])
     ok = fr is not None and fr["lv"].get(lv) is not None
     if ok:
         d = fr["lv"][lv]
-        sh = _shift(E, k, fr, lv)
+        sh = _shift(E, k, fr, lv) if sh is None else sh
         zw = -fr["wall"] * 1e6 + sh[1]                          # substrate (flipped: below the bubble)
         band = lambda a2: a2.axhspan(0, zw, color=G.GIF["wall_color"], lw=0, zorder=1) if zw > 0 else None
         if zw > 0:
@@ -318,6 +352,7 @@ def _save(fig, stem, formats):
 
 
 def fig_compare(E, frames, lv, color, title, out_stem, S, formats):
+    SH = shifts(E, frames, lv)
     W, H, tw = _layout(4)
     fig = plt.figure(figsize=(W, H))
     rows = [("Exp.", 0), ("Num.", 0), ("Exp.", 6), ("Num.", 6)]
@@ -330,7 +365,7 @@ def fig_compare(E, frames, lv, color, title, out_stem, S, formats):
             if who == "Exp.":
                 _exp_tile(ax, E, k, S, bar=(j == 0))
             else:
-                _num_tile(ax, E, k, frames[k], lv, color, S, bar=(j == 0))
+                _num_tile(ax, E, k, frames[k], lv, color, S, bar=(j == 0), sh=SH[k])
         fig.text((x0 - 0.06) / W, (y + tw / 2) / H, who, rotation=90, ha="right", va="center", fontsize=S["label_size"])
     # legend line under the title: what the simulated frames show
     from matplotlib.patches import Patch
@@ -344,6 +379,7 @@ def fig_compare(E, frames, lv, color, title, out_stem, S, formats):
 
 
 def fig_overlay(E, frames, lv, title, out_stem, S, formats):
+    SH = shifts(E, frames, lv)
     W, H, tw = _layout(2)
     fig = plt.figure(figsize=(W, H))
     x0 = F1["label_w"]
@@ -355,7 +391,7 @@ def fig_overlay(E, frames, lv, title, out_stem, S, formats):
             _exp_tile(ax, E, k, S, bar=(j == 0))
             fr = frames[k]
             if fr is not None and fr["lv"].get(lv) is not None:
-                sh = _shift(E, k, fr, lv)
+                sh = SH[k]
                 for s in fr["lv"][lv]["segs"]:
                     s = _rot(s, fr["lv"][lv]["c"], F1["overlay_rot"])          # about the silhouette centroid
                     ax.plot(s[:, 0] + sh[0], s[:, 1] + sh[1], "-", color=F1["outline"], lw=F1["outline_lw"], zorder=6, path_effects=outline_pe())

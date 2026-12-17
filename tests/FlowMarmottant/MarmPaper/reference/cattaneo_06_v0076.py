@@ -18,8 +18,11 @@ the drive period:
     jet + k0 + k (2 us = 0.2 cycle apart) and simulation paper time t_jet + (k0 + k) * 0.2 / f_sim.
   * size: the simulated bubble is scaled by R_video / R0 = 36 / 2.95 into the video's micrometres, so a bubble at its
     rest radius covers the same area in both rows; the scale bars are 50 um (video) and 50 R0/R_video um (sim).
-  * registration: substrate on substrate (vertical; the video's substrate is at the TOP, so the simulation is drawn
-    unflipped, as Extended Data Fig. 3), silhouette centroid on the video bubble's centroid (horizontal).
+  * registration, substrate fixed (lab frame): substrate on substrate (vertical; the video's substrate is at the
+    TOP, so the simulation is drawn unflipped, as Extended Data Fig. 3); horizontally ONE offset, the silhouette
+    centroid of the jet tile (else the first tile with a surface) on the video bubble centroid of that frame, the
+    other tiles moving with the simulated gas centroid (cattaneo_06_fig1 F1 register = "centroid": every tile on
+    its own video centroid, as before).
 Simulation frames: from the plotfiles (pipeline, cattaneo_06exp.post), or, without plotfiles, from the rendered
 3dside GIF frames of an earlier analysis (EPS: every projected triangle with its shading, in paint order):
     python3 cattaneo_06_v0076.py --gif-frames <figdir>/<stem>_gif_frames --figdir OUT [--stem S]
@@ -44,7 +47,8 @@ DATA = os.path.join(_HERE, "gallery_v0076.npz")
 V = dict(k0=-4, n=12,                 # tiles: camera frames jet-4 .. jet+7 (-0.8 .. +1.4 cycles)
          t_jet=6.87,                  # simulation first jet [us, paper time] (06Exp HighPa: first conical collapse)
          f_sim=1.0e6, R0_sim=2.95,    # 06Exp drive frequency [Hz] and rest radius [um]
-         bar_um=50.0)
+         bar_um=50.0,
+         half_R0=8.0 / 2.95)          # side-view box half-width in R0 (8 um for the 06Exp 2.95 um bubble)
 
 
 def load_video():
@@ -174,27 +178,42 @@ def _video_tile(ax, E, i, cyc, S, bar):
         _bar(ax, E, "%g µm" % V["bar_um"], "black", S)
 
 
-def _place(E, i, fr, lv, scale):
-    """(scaled XY, segs, shift) of the simulated silhouette: substrate on the video substrate, centroid on the video
-    bubble centroid."""
+def _place(E, i, fr, lv, scale, ref=None):
+    """Screen shift of the simulated silhouette: substrate on the video substrate (vertical); horizontally the
+    centroid on the video bubble centroid of frame i, or, with ref = (i_ref, fr_ref), on that of the reference tile
+    plus the lab-frame centroid motion since it."""
     d = fr["lv"][lv]
     wall = fr["wall"] * 1e6 * scale
-    sh = np.array([_video_cx(E, i) - d["c"][0] * scale, E["wall_y"] - wall])
-    return sh
+    if ref is None:
+        return np.array([_video_cx(E, i) - d["c"][0] * scale, E["wall_y"] - wall])
+    ir, fr0 = ref
+    x = _video_cx(E, ir) - fr0["lv"][lv]["c"][0] * scale + scale * F.lab_disp(fr, fr0, G.GIF["side_azim"], False)[0]
+    return np.array([x, E["wall_y"] - wall])
+
+
+def _refs(idx, frames, lv):
+    """Per tile the horizontal reference (i_ref, fr_ref) of the lab-frame registration (None: per-tile centroid)."""
+    if F.F1["register"] == "centroid":
+        return [None] * len(idx)
+    ok = [k for k in range(len(idx)) if frames[k] is not None and frames[k]["lv"].get(lv) is not None]
+    if not ok:
+        return [None] * len(idx)
+    r = -V["k0"] if -V["k0"] in ok else ok[0]                    # the jet tile (0 T) if it has a surface
+    return [(idx[r], frames[r])] * len(idx)
 
 
 def _scaled(d, scale):
     return dict(d, XY=d["XY"] * scale, segs=[sg * scale for sg in d["segs"]], c=d["c"] * scale)
 
 
-def _num_tile(ax, E, i, cyc, fr, lv, color, scale, S, bar):
+def _num_tile(ax, E, i, cyc, fr, lv, color, scale, S, bar, ref=None):
     s = E["size_um"]
     ax.set_facecolor("white")
     band = lambda a2: a2.axhspan(E["wall_y"], s, color=G.GIF["wall_color"], lw=0, zorder=1)
     band(ax)
     ax.axhline(E["wall_y"], color=G.GIF["wall_edge"], lw=1.4, zorder=5)
     if fr is not None and fr["lv"].get(lv) is not None:
-        sh = _place(E, i, fr, lv, scale)
+        sh = _place(E, i, fr, lv, scale, ref)
         F.draw_surface(ax, _scaled(fr["lv"][lv], scale), color, sh, bg=band)
     else:
         ax.text(s / 2, s / 2, "past the end\nof the run" if fr is None else "no surface", ha="center", va="center",
@@ -217,12 +236,13 @@ def _grid(fig, E, rows, H, tw, draw, S):
 def fig_compare(E, idx, cyc, frames, lv, color, scale, title, out_stem, S, formats):
     W, H, tw = F._layout(4)
     fig = plt.figure(figsize=(W, H))
+    refs = _refs(idx, frames, lv)
 
     def draw(ax, who, k, bar):
         if who == "Exp.":
             _video_tile(ax, E, idx[k], cyc[k], S, bar)
         else:
-            _num_tile(ax, E, idx[k], cyc[k], frames[k], lv, color, scale, S, bar)
+            _num_tile(ax, E, idx[k], cyc[k], frames[k], lv, color, scale, S, bar, refs[k])
     _grid(fig, E, [("Exp.", 0), ("Num.", 0), ("Exp.", 6), ("Num.", 6)], H, tw, draw, S)
     from matplotlib.patches import Patch
     x0 = F.F1["label_w"]
@@ -241,13 +261,14 @@ def fig_compare(E, idx, cyc, frames, lv, color, scale, title, out_stem, S, forma
 def fig_overlay(E, idx, cyc, frames, lv, scale, title, out_stem, S, formats):
     W, H, tw = F._layout(2)
     fig = plt.figure(figsize=(W, H))
+    refs = _refs(idx, frames, lv)
 
     def draw(ax, who, k, bar):
         i = idx[k]
         _video_tile(ax, E, i, cyc[k], S, bar)
         fr = frames[k]
         if fr is not None and fr["lv"].get(lv) is not None:
-            sh = _place(E, i, fr, lv, scale)
+            sh = _place(E, i, fr, lv, scale, refs[k])
             for sg in fr["lv"][lv]["segs"]:
                 sg = sg * scale
                 ax.plot(sg[:, 0] + sh[0], sg[:, 1] + sh[1], "-", color=F.F1["outline"], lw=F.F1["outline_lw"],
@@ -289,8 +310,8 @@ def _figures(E, idx, cyc, frames, figdir, stem, formats, levels):
 
 
 def _report(idx, cyc, t_sim, frames):
-    print("  [v0076] video R = 36 um, 100 kHz, glass  vs  06Exp R0 %.2f um, %.0f kHz: scale x%.2f, time in cycles about the"
-          " first jet (sim %.2f us paper time)" % (V["R0_sim"], V["f_sim"] / 1e3, 36.0 / V["R0_sim"], t_sim[0] - cyc[0] / V["f_sim"] * 1e6))
+    print("  [v0076] video R = 36 um, 100 kHz, glass  vs  simulation R0 %.2f um, %.0f kHz: scale x%.2f, time in cycles about"
+          " the first jet (sim %.2f us paper time)" % (V["R0_sim"], V["f_sim"] / 1e3, 36.0 / V["R0_sim"], t_sim[0] - cyc[0] / V["f_sim"] * 1e6))
     for i, c, t, fr in zip(idx, cyc, t_sim, frames):
         print("  [v0076] %+.1f T: video camera frame %d (%+.0f us)  <->  sim t = %.2f us paper %s"
               % (c, i, c * 10.0, t, "" if fr is not None else "(past the end of the run)"))
@@ -312,7 +333,7 @@ def v0076_figures(a, C, plotdir, figdir):
     V["R0_sim"] = C.R0 * 1e6
     levels = tuple(G.GIF["iso_levels"])
     todo = sorted({pf for pf in pfs if pf is not None})
-    got = dict(zip(todo, _pool_map(F._side_frame, [(pf, 8.0e-6, G.GIF["side_azim"], levels, F.F1["sil_res"], False)
+    got = dict(zip(todo, _pool_map(F._side_frame, [(pf, V["half_R0"] * C.R0, G.GIF["side_azim"], levels, F.F1["sil_res"], False)
                                                    for pf in todo], max(1, a.nproc)))) if todo else {}
     frames = [got.get(pf) if pf is not None else None for pf in pfs]
     _report(idx, cyc, t_sim, frames)
