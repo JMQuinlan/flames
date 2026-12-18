@@ -30,9 +30,11 @@ Outputs (<figdir>/<stem>...):
 Cross-section per geometry (cattaneo_06_common.geometry):
   slab    RADIAL slab: the axis-row profile p(r), eta(r) revolved into a disk.
   octant  the x-z (default) symmetry plane, first cell layer, mirrored to the full disk.
-  full    no symmetry assumed: the bubble centre is the gas-volume centroid of each frame
-          (weight (1 - eta) dV over cells with eta < 0.95, leaf cells only), and the actual 2-D slice
-          through it is shown (centred on it); cells outside the domain are drawn grey (walls).
+  full    no symmetry assumed.  --gif-frame wall (default): lab frame, every frame is centred on the FIRST frame's
+          gas centroid, so the substrate stays fixed on screen and the bubble's migration shows; --gif-frame
+          centroid: each frame centred on its own gas centroid (weight (1 - eta) dV over cells with eta < 0.95,
+          leaf cells only; the substrate moves).  The actual 2-D slice through that point is shown; cells outside
+          the domain are drawn grey (walls).
 Field frames are the plotfiles (every --gif-every); the R(t) curve and marker come from thermo.dat
 (gas volume every ~1 ns), R = R0 V/V0 (slab) or R0 (V/V0)^(1/3) (octant/full), as thermo_radius().
 For a restarted run V0 is taken from the first row of the thermo.dat of the run it restarted from
@@ -165,6 +167,28 @@ def _finest_dx(ds):
                      for d in range(3)])
 
 
+def substrate_z(ds):
+    """[2026-12-17] z [m] of the substrate surface.  Rigid 06Exp runs: the top face z_hi.  Soft-substrate (_Tissue)
+    runs: the gel surface species.ic.expression.constant.zs read from the run's metadata (the box then extends into
+    the gel above it, see make_06Exp_Tissue_decks.py).  Falls back to z_hi when there is no metadata or no gel."""
+    zhi = float(ds.domain_right_edge[2])
+    d = os.path.abspath(str(ds.directory))        # yt: the plotfile's parent directory (the run's plot_file dir)
+    md = next((m for m in (os.path.join(d, "metadata"), os.path.join(os.path.dirname(d), "metadata"))
+               if os.path.isfile(m)), None)
+    try:
+        kv = {}
+        for line in (open(md) if md else ()):
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        names = kv.get("species.phase0.names", "").split() + kv.get("species.phase1.names", "").split()
+        if kv.get("elastic.on", "0").split()[0] == "1" and "gel" in names and "species.ic.expression.constant.zs" in kv:
+            return float(kv["species.ic.expression.constant.zs"].split()[0])
+    except (OSError, ValueError):
+        pass
+    return zhi
+
+
 def gas_centroid(ds):
     """Gas-volume centroid from eta over the leaf cells: weight (1 - eta) dV, cells with eta < 0.95
     only (trace gas in the liquid would bias it).  Domain centre if there is no gas."""
@@ -289,7 +313,10 @@ def _surface(ds, geom, half, centre, level=0.5):
 
 
 def _extract(args):
-    pf, geom, plane, half, want3d = args
+    """args (pf, geom, plane, half, want3d[, fixed]): fixed = a 3-vector [m] puts every frame on that point (lab
+    frame: the substrate stays put and the bubble moves), None centres each frame on its own gas centroid."""
+    pf, geom, plane, half, want3d = args[:5]
+    fixed = args[5] if len(args) > 5 else None
     ds = _yt().load(pf)
     t = float(ds.current_time)
     if geom == "slab":
@@ -299,19 +326,24 @@ def _extract(args):
         r = np.sqrt(x ** 2 + 2 * y0 ** 2)
         return dict(t=t, kind="radial", r=r, p=cg[FIELD_P].d[:, 0, 0].copy(), eta=cg[FIELD_E].d[:, 0, 0].copy(),
                     centre=np.zeros(3), tri=None)
-    centre = gas_centroid(ds) if geom == "full" else np.zeros(3)
+    centroid = gas_centroid(ds) if geom == "full" else np.zeros(3)
+    centre = np.asarray(fixed, float) if (fixed is not None and geom == "full") else centroid
     u, v, P, E, Vu, Vv, Vn = _plane_cut(ds, geom, plane, half, centre)
     tris = {lv: _surface(ds, geom, half, centre, lv) for lv in GIF["iso_levels"]} if want3d else {}
-    # substrate (top face, z = z_hi) above the gas centroid; full 3-D runs only (06Exp)
-    wall = float(ds.domain_right_edge[2]) - centre[2] if geom == "full" else None
+    # substrate (top face z_hi, or the gel surface of a _Tissue run) above the gas centroid; full 3-D runs only (06Exp)
+    wall = substrate_z(ds) - centre[2] if geom == "full" else None
     return dict(t=t, kind="plane", u=u, v=v, P=P, E=E, Vu=Vu.astype(np.float32), Vv=Vv.astype(np.float32),
                 Sp=np.sqrt(Vu ** 2 + Vv ** 2 + Vn ** 2).astype(np.float32),
-                centre=centre, tri=tris.get(0.5), tris=tris, wall=wall)
+                centre=centre, centroid=centroid, tri=tris.get(0.5), tris=tris, wall=wall)
 
 
 # =========================================================================================== #
 #  Drawing
 # =========================================================================================== #
+def _centroid_of(pf):
+    return gas_centroid(_yt().load(pf))
+
+
 def _nice_up(x):
     """Smallest 1/2/5 x 10^k >= x."""
     if not np.isfinite(x) or x <= 0:
@@ -521,7 +553,7 @@ def _draw_R(ax, ctx, t_now):
                 ms=S["ms_exp"] + 0.6, label="Experiment", zorder=5)
     tc, Rc = ctx["catt"]
     m = inw(tc)
-    ax.plot(tc[m] * um + off, Rc[m] * um, "-.", color=S["c_catt"], lw=1.2, label="Cattaneo model")
+    ax.plot(tc[m] * um + off, Rc[m] * um, "-.", color=S["c_catt"], lw=1.2, label=ctx.get("model_label", "Cattaneo model"))
     ts, Rs = ctx["Rsim"]
     m = (ts * um + offs >= w0 - 0.05) & (ts * um + offs <= w1 + 0.05)
     ax.plot(ts[m] * um + offs, Rs[m] * um, "-", color=S["c_vol"], lw=1.5, zorder=4, label=r"Num. $R_\mathrm{vol}$")
@@ -849,9 +881,11 @@ def assemble_gif(frame_dir, out, fps):
 # =========================================================================================== #
 #  Driver
 # =========================================================================================== #
-def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None):
+def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None, model=None, exp=None):
     """a: the argparse namespace of cattaneo_06_common.main (gif_* options, exp_shift, nproc, stem,
-    rvol_norm).  sim: sim_radii() dict if already computed (fallback R(t) without thermo.dat)."""
+    rvol_norm).  sim: sim_radii() dict if already computed (fallback R(t) without thermo.dat).
+    model: (label, t [s], R [m]) of the model curve on the R(t) panel (default the Cattaneo et al. model);
+    exp: (t [s], R [m]) of the measured radius (default the Fig. 2a Source Data of case_tag)."""
     S = dict(cc.FIG)
     S.update(font_size=GIF["font"], label_size=GIF["font"], tick_size=GIF["font"], legend_size=GIF["font"],
              title_size=GIF["font"])
@@ -885,14 +919,25 @@ def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None):
     # ---- frames -------------------------------------------------------------------------------- #
     Rmax = float(np.nanmax(Rsim[1]))
     half = (a.gif_half * 1e-6) if a.gif_half else max(1.6 * C.R0, 1.3 * Rmax)
+    fixed = None
+    if geom == "full" and getattr(a, "gif_frame", "wall") == "wall":
+        # lab frame: every frame on the first frame's gas centroid, so the substrate stays put and the bubble's
+        # migration shows; the view is widened by the centroid travel between the first and last frames
+        c01 = _pool_map(_centroid_of, [fs[0], fs[-1]], min(2, nproc))
+        fixed = c01[0]
+        drift = float(np.linalg.norm(c01[1] - c01[0]))
+        if not a.gif_half:
+            half += drift
+        print("  [gif] lab frame (substrate fixed): view centre = first-frame gas centroid (%.3f, %.3f, %.3f) um, "
+              "centroid travel to the last frame %.3f um" % (*(fixed * 1e6), drift * 1e6))
     cut_half = a.gif_cut_half * C.R0
     # the 3-D cut face needs the slice out to cut_half; the 2-D views are cropped to `half` again (_field_grid)
-    frames = _pool_map(_extract, [(pf, geom, a.gif_plane, max(half, cut_half) if want3d else half, want3d)
+    frames = _pool_map(_extract, [(pf, geom, a.gif_plane, max(half, cut_half) if want3d else half, want3d, fixed)
                                   for pf in fs], nproc)
     frames.sort(key=lambda f: f["t"])
     tf = np.array([f["t"] for f in frames])
     if geom == "full":
-        c = np.array([f["centre"] for f in frames]) * um
+        c = np.array([f["centroid"] for f in frames]) * um
         print("  [gif] bubble centroid [um]: first (%.3f, %.3f, %.3f), last (%.3f, %.3f, %.3f)" % (*c[0], *c[-1]))
 
     p_inf = C.liq.p_inf
@@ -902,8 +947,11 @@ def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None):
 
     # ---- right panel: model, experiment, window --------------------------------------------- #
     t_end = max(tf.max(), Rsim[0].max()) + 0.3e-6
-    catt = cc.solve_cattaneo(C.pa, cc.Envelope(), t_end, P=dict(R0=C.R0))
-    exp = cc.load_experiment(case_tag, a.exp_shift)
+    if model is None:
+        model = ("Cattaneo model",) + tuple(cc.solve_cattaneo(C.pa, cc.Envelope(), t_end, P=dict(R0=C.R0)))
+    model_label, catt = model[0], tuple(model[1:])
+    if exp is None:
+        exp = cc.load_experiment(case_tag, a.exp_shift)
     if a.gif_window:
         window = tuple(a.gif_window)
     else:
@@ -920,7 +968,7 @@ def make_gifs(a, C, case_tag, plotdir, figdir, geom, sim=None):
 
     ctx = dict(S=S, geom=geom, plane=a.gif_plane, half=half, p_inf=p_inf, cmap=a.gif_cmap, vmax=vmax, lin=lin,
                norm=SymLogNorm(linthresh=lin, linscale=1.0, vmin=-vmax, vmax=vmax, base=10),
-               toff=toff, toff_sim=toff_sim, window=window, ylim=ylim, catt=catt, exp=exp, Rsim=Rsim, hi=case_tag == "hi",
+               toff=toff, toff_sim=toff_sim, window=window, ylim=ylim, catt=catt, model_label=model_label, exp=exp, Rsim=Rsim, hi=case_tag == "hi",
                dpi=a.gif_dpi, bubble_color=S["bubble_color"][True], iso=0.5, iface_color=GIF["iface_color"],
                title=cc.paper_title(C), title_short=cc.paper_title(C))
 
@@ -982,6 +1030,10 @@ def add_args(ap):
     g.add_argument("--gif-kinds", default=None, metavar="LIST",
                    help="comma list of GIFs to write from bubble,pair,pcut,ucut,3d,3dcut,3dcutshell,3dside (default: all enabled; "
                         "pcut = 2-D pressure cut, substrate at the bottom; ucut = the same cut coloured by |u| with streamlines; 3dside = level side view, substrate at the bottom, full 3-D runs only)")
+    g.add_argument("--gif-frame", choices=("wall", "centroid"), default="wall",
+                   help="full 3-D runs: wall = lab frame, every frame on the first frame's gas centroid so the substrate "
+                        "stays fixed and the bubble migrates (default); centroid = each frame centred on its own gas "
+                        "centroid (the substrate moves)")
     g.add_argument("--gif-umax", type=float, default=None, help="ucut colour limit |u| [m/s] (default auto, 99.5th percentile)")
     g.add_argument("--gif-dpi", type=int, default=GIF["dpi"], help="frame dpi (default %d)" % GIF["dpi"])
     g.add_argument("--gif-thermo-v0", default=None, metavar="V0|THERMO",

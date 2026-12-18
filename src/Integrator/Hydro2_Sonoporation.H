@@ -162,12 +162,27 @@ public:
         if (!(q > 0.0) || !(J > 0.0)) return 1.0;
         return std::pow(J, 2.0 / 3.0) / std::sqrt(q);
     }
+    // [2026-12-16 flag fix] FLAG is an evolving field, so a regrid fills new fine cells by cell_cons_interp, which
+    // mixes the bit masks (e.g. 8 and 24 -> 11 = "shear + hyd exceeded").  Rebuild the mask: the exceedance bits
+    // from the running maxima (interpolation keeps those within their neighbours' bounds), bits 8/16 by rounding to
+    // the nearest legal history value (0, 8, 24).
+    template <class A>
+    int Flags(const A &s, int i, int j, int k) const
+    {
+        const Set::Scalar raw = s(i, j, k, FLAG);
+        int fl = (raw >= 16.0) ? 24 : ((raw >= 4.0) ? 8 : 0);
+        if (!(fl & 8)) return 0;
+        if (s(i, j, k, SHEAR_MAX) >= ShearCrit())             fl |= 1;
+        if (s(i, j, k, DAAH_MAX) >= strain_crit)              fl |= 2;
+        if ((fl & 16) && s(i, j, k, DAAK_MAX) >= strain_crit) fl |= 4;
+        return fl;
+    }
     // per-cell update of the running quantities, flags and first-exceedance times
     template <class A>
     void Update(const A &s, int i, int j, int k, Set::Scalar time, bool kin) const
     {
         if (time < t_start) return;
-        int fl = (int)std::lround(s(i, j, k, FLAG));
+        int fl = Flags(s, i, j, k);
         const bool first = !(fl & 8);
         if (first) { s(i, j, k, TN_MAX) = s(i, j, k, TN); s(i, j, k, TN_MIN) = s(i, j, k, TN); }
         s(i, j, k, SHEAR_MAX) = std::max(s(i, j, k, SHEAR_MAX), s(i, j, k, SHEAR));

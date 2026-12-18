@@ -190,6 +190,20 @@ public:
     ///   0 = legacy layered path (known bad; kept for A/B only)
     int ghost_mode = 3;
 
+    /// [2026-12-17] nscbc.supersonic_outflow (default 0 = legacy, bit-identical): on an OUTFLOW face, where the
+    /// outward normal Mach number M_out = un_out / a >= nscbc.supersonic_mach (default 1.0), do NOT impose the
+    /// relaxed "incoming" wave: all four characteristics then leave the domain (Poinsot & Lele 1992, supersonic
+    /// outflow: every L_i from the interior).  Without it the incoming-wave relaxation is divided by (un - a) -> 0
+    /// at M_out -> 1 (xi = L / (un - a)) and its transverse part (1 - beta) T does not vanish there, so a shock
+    /// leaving the box with a supersonic post-shock flow (rocket blast wave: M ~ 1.4) blows up the face.
+    int supersonic_outflow = 0;
+    Set::Scalar supersonic_mach = 1.0;
+    /// [2026-12-17] nscbc.K_mach_max (default 0 = legacy): cap |M| in the outflow relaxation coefficient
+    /// K = sigma a (1 - M^2) / L at this value.  With the local M, supersonic flow through the face (e.g. supersonic
+    /// entrainment INTO an outflow face) makes K < 0: the face then drives the pressure AWAY from target_p, which
+    /// feeds back (lower p -> faster inflow) and drains the box (rocket feed run, top face, 2026-12-17).
+    Set::Scalar K_mach_max = 0.0;
+
     NSCBC4() = default;
 
     /// Constructor with input file parsing
@@ -287,6 +301,12 @@ public:
         Set::Scalar cv1_ = eos1.Cv();
         Set::Scalar pref_local = pref;
         Set::Scalar small_local = small;
+        const int ss_on = supersonic_outflow;
+        // [2026-12-17] nscbc.K_mach_max (> 0): the Mach number in the relaxation K = sigma a (1 - M^2) / L is capped
+        // at K_mach_max, so K never changes sign (Poinsot & Lele 1992 use a fixed maximum M).  0 = legacy (local M).
+        const Set::Scalar km_max = K_mach_max;
+        auto KM = [=] AMREX_GPU_HOST_DEVICE (Set::Scalar m) -> Set::Scalar { return (km_max > 0.0 && std::abs(m) > km_max) ? km_max : m; };
+        const Set::Scalar ss_mach = supersonic_mach;
 
         // Capture boundary parameters for GPU
         BoundaryParams params_xlo_local = params_xlo;
@@ -736,8 +756,8 @@ public:
                         // Motheau 2017 Eq. 38: K = sigma * c * (1 - M^2) / L
                         // (matches the four edge K formulas; original divided by a_c
                         // which made the corner relaxation 1/a^2 too weak vs the paper)
-                        Set::Scalar Kx = sigma_x * (1.0 - Mx_c * Mx_c) * a_c / Lx_ref;
-                        Set::Scalar Ky = sigma_y * (1.0 - My_c * My_c) * a_c / Ly_ref;
+                        Set::Scalar Kx = sigma_x * (1.0 - KM(Mx_c) * KM(Mx_c)) * a_c / Lx_ref;
+                        Set::Scalar Ky = sigma_y * (1.0 - KM(My_c) * KM(My_c)) * a_c / Ly_ref;
 
                         // incoming invariants w = p - rho a u.n_out and their drive values (see BoundaryParams)
                         Set::Scalar wx_c = p_c - rho_c * a_c * ((cx == 1) ? vx_c : -vx_c);
@@ -776,15 +796,28 @@ public:
                             Ly_in = 0.0;
                         }
 
+                        // [2026-12-17] nscbc.supersonic_outflow: a direction whose outward normal Mach >= supersonic_mach
+                        // keeps its interior L (nothing incoming); the other direction, if outflow, is relaxed on its own.
+                        const bool ssx = ss_on && ftx == Type::Outflow && ((cx == 1) ? vx_c : -vx_c) >= ss_mach * a_c;
+                        const bool ssy = ss_on && fty == Type::Outflow && ((cy == 1) ? vy_c : -vy_c) >= ss_mach * a_c;
+                        if (ssx && !ssy && fty == Type::Outflow) Ly_in = Ky * (wy_c - wy_t);
+                        if (ssy && !ssx && ftx == Type::Outflow) Lx_in = Kx * (wx_c - wx_t);
+
                         // Update wave amplitudes with coupled values
-                        if (cx == 1)
-                            L1_x = Lx_in;
-                        else
-                            L4_x = Lx_in;
-                        if (cy == 1)
-                            L1_y = Ly_in;
-                        else
-                            L4_y = Ly_in;
+                        if (!ssx)
+                        {
+                            if (cx == 1)
+                                L1_x = Lx_in;
+                            else
+                                L4_x = Lx_in;
+                        }
+                        if (!ssy)
+                        {
+                            if (cy == 1)
+                                L1_y = Ly_in;
+                            else
+                                L4_y = Ly_in;
+                        }
 
                         // =============================================================
                         // STEP 7: Reconstruct gradients from modified L vectors
@@ -1071,8 +1104,8 @@ public:
                                 Set::Scalar L4_2 = (v2_c + a_c) * (dp_d2 + rho_c * a_c * dv2_d2);
 
                                 // 2x2 coupled incoming waves
-                                Set::Scalar K1 = sig1 * (1.0 - Mn1 * Mn1) * a_c / Lr1;
-                                Set::Scalar K2 = sig2 * (1.0 - Mn2 * Mn2) * a_c / Lr2;
+                                Set::Scalar K1 = sig1 * (1.0 - KM(Mn1) * KM(Mn1)) * a_c / Lr1;
+                                Set::Scalar K2 = sig2 * (1.0 - KM(Mn2) * KM(Mn2)) * a_c / Lr2;
                                 Set::Scalar ab2 = (1.0 - 0.5 * (bet1 + bet2)) / 2.0;
                                 // incoming invariants w = p - rho a u.n_out and their drive values (see BoundaryParams)
                                 Set::Scalar w1_c = p_c - rho_c * a_c * ((cc1 == 1) ? v1_c : -v1_c);
@@ -1358,10 +1391,10 @@ public:
                             }
                         }
 #endif
-                        Set::Scalar K = params_xlo_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_xlo_local.L_ref);
+                        Set::Scalar K = params_xlo_local.sigma * (1.0 - KM(M_loc) * KM(M_loc)) * a_bnd / (params_xlo_local.L_ref);
                         const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(0, sc_lkey, i_bnd, j, k, time, p_bnd - params_xlo_local.target_p, a_bnd, sc_r(i_bnd, j, k)) : 0.0;
 
-                        if (params_xlo_local.type == Type::Outflow)
+                        if (params_xlo_local.type == Type::Outflow && !(ss_on && -un_bnd >= ss_mach * a_bnd))
                         {
                             L4 = K * ((p_bnd + rho_bnd * a_bnd * un_bnd) - (params_xlo_local.target_p + rho_bnd * a_bnd * params_xlo_local.target_u + params_xlo_local.drive_h * params_xlo_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_xlo_local.beta) * T4;
                         }
@@ -1638,10 +1671,10 @@ public:
                             }
                         }
 #endif
-                        Set::Scalar K = params_xhi_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_xhi_local.L_ref);
+                        Set::Scalar K = params_xhi_local.sigma * (1.0 - KM(M_loc) * KM(M_loc)) * a_bnd / (params_xhi_local.L_ref);
                         const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(1, sc_lkey, i_bnd, j, k, time, p_bnd - params_xhi_local.target_p, a_bnd, sc_r(i_bnd, j, k)) : 0.0;
 
-                        if (params_xhi_local.type == Type::Outflow)
+                        if (params_xhi_local.type == Type::Outflow && !(ss_on && un_bnd >= ss_mach * a_bnd))
                         {
                             L1 = K * ((p_bnd - rho_bnd * a_bnd * un_bnd) - (params_xhi_local.target_p - rho_bnd * a_bnd * params_xhi_local.target_u + params_xhi_local.drive_h * params_xhi_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_xhi_local.beta) * T1;
                         }
@@ -1914,10 +1947,10 @@ public:
                             }
                         }
 #endif
-                        Set::Scalar K = params_ylo_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_ylo_local.L_ref);
+                        Set::Scalar K = params_ylo_local.sigma * (1.0 - KM(M_loc) * KM(M_loc)) * a_bnd / (params_ylo_local.L_ref);
                         const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(2, sc_lkey, i, j_bnd, k, time, p_bnd - params_ylo_local.target_p, a_bnd, sc_r(i, j_bnd, k)) : 0.0;
 
-                        if (params_ylo_local.type == Type::Outflow)
+                        if (params_ylo_local.type == Type::Outflow && !(ss_on && -un_bnd >= ss_mach * a_bnd))
                         {
                             L4 = K * ((p_bnd + rho_bnd * a_bnd * un_bnd) - (params_ylo_local.target_p + rho_bnd * a_bnd * params_ylo_local.target_v + params_ylo_local.drive_h * params_ylo_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_ylo_local.beta) * T4;
                         }
@@ -2178,10 +2211,10 @@ public:
                             }
                         }
 #endif
-                        Set::Scalar K = params_yhi_local.sigma * (1.0 - M_loc * M_loc) * a_bnd  / (params_yhi_local.L_ref);
+                        Set::Scalar K = params_yhi_local.sigma * (1.0 - KM(M_loc) * KM(M_loc)) * a_bnd  / (params_yhi_local.L_ref);
                         const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(3, sc_lkey, i, j_bnd, k, time, p_bnd - params_yhi_local.target_p, a_bnd, sc_r(i, j_bnd, k)) : 0.0;
 
-                        if (params_yhi_local.type == Type::Outflow)
+                        if (params_yhi_local.type == Type::Outflow && !(ss_on && un_bnd >= ss_mach * a_bnd))
                         {
                             L1 = K * ((p_bnd - rho_bnd * a_bnd * un_bnd) - (params_yhi_local.target_p - rho_bnd * a_bnd * params_yhi_local.target_v + params_yhi_local.drive_h * params_yhi_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_yhi_local.beta) * T1;
                         }
@@ -2400,9 +2433,9 @@ public:
                                 T2 += ut2b * (a2_bnd * dr2 - dp2) + (a2_bnd * rho_bnd - gm_bnd * p_bnd) * dw2;
                             }
                         }
-                        Set::Scalar K = params_zlo_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_zlo_local.L_ref);
+                        Set::Scalar K = params_zlo_local.sigma * (1.0 - KM(M_loc) * KM(M_loc)) * a_bnd / (params_zlo_local.L_ref);
                         const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(4, sc_lkey, i, j, k_bnd, time, p_bnd - params_zlo_local.target_p, a_bnd, sc_r(i, j, k_bnd)) : 0.0;
-                        if (params_zlo_local.type == Type::Outflow)
+                        if (params_zlo_local.type == Type::Outflow && !(ss_on && -un_bnd >= ss_mach * a_bnd))
                         {
                             L4 = K * ((p_bnd + rho_bnd * a_bnd * un_bnd) - (params_zlo_local.target_p + rho_bnd * a_bnd * params_zlo_local.target_u + params_zlo_local.drive_h * params_zlo_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_zlo_local.beta) * T4;
                         }
@@ -2593,9 +2626,9 @@ public:
                                 T2 += ut2b * (a2_bnd * dr2 - dp2) + (a2_bnd * rho_bnd - gm_bnd * p_bnd) * dw2;
                             }
                         }
-                        Set::Scalar K = params_zhi_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_zhi_local.L_ref);
+                        Set::Scalar K = params_zhi_local.sigma * (1.0 - KM(M_loc) * KM(M_loc)) * a_bnd / (params_zhi_local.L_ref);
                         const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(5, sc_lkey, i, j, k_bnd, time, p_bnd - params_zhi_local.target_p, a_bnd, sc_r(i, j, k_bnd)) : 0.0;
-                        if (params_zhi_local.type == Type::Outflow)
+                        if (params_zhi_local.type == Type::Outflow && !(ss_on && un_bnd >= ss_mach * a_bnd))
                         {
                             L1 = K * ((p_bnd - rho_bnd * a_bnd * un_bnd) - (params_zhi_local.target_p - rho_bnd * a_bnd * params_zhi_local.target_u + params_zhi_local.drive_h * params_zhi_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_zhi_local.beta) * T1;
                         }

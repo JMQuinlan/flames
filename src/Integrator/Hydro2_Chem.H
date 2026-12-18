@@ -47,6 +47,12 @@ public:
     // chem.alpha_min (default 0): no reaction where the reacting phase holds less than this volume fraction (its
     // temperature in a trace phase -- the gas inside the liquid side of an interface -- is not reliable)
     Set::Scalar alpha_min = 0.0;
+    // [2026-12-17] IGNITER / FLAMEHOLDER (chem.pilot.on, default 0 = off, nothing changes): inside the box
+    // chem.pilot.lo <= x <= chem.pilot.hi (cell centres) the reactant also burns at the forced rate 1/chem.pilot.tau,
+    // whatever its temperature:  Y <- min(Y_Arrhenius, Y0 exp(-dt/tau)).  The energy is the reaction's own heat Q
+    // (no external source), so the pilot only decides WHERE the mixture is lit -- a spark plug / igniter held on.
+    int pilot_on = 0;
+    Set::Scalar pilot_lo[3] = {0.0, 0.0, 0.0}, pilot_hi[3] = {0.0, 0.0, 0.0}, pilot_tau = 0.0;
     int max_sub = 20000;
     int pele = 0;                            // chem.backend = pele: mechanism of the build (Hydro2_Pele.H)
     Set::Scalar rtol = 1.0e-6, atol = 1.0e-12;   // error control of the pele reactor (on the mass fractions)

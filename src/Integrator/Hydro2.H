@@ -517,6 +517,20 @@ protected:
 
     BC::NSCBC *nscbc_bc = nullptr;
     BC::NSCBC4 *nscbc4_bc = nullptr;
+    // [2026-12-17] nscbc.<face>.patch.*: a fixed-mass-flux INJECTOR patch on an NSCBC face (default off).  Ghost
+    // cells of that face whose boundary-cell centre lies inside the box [patch.lo, patch.hi] get the injector state
+    // instead of the NSCBC fill: normal mass flux patch.mdot INTO the domain, zero tangential momentum, per-phase
+    // densities / energies / eta / pressure copied from the boundary cell (zero gradient), total energy = boundary
+    // internal + the new kinetic energy.  The rest of the face keeps its NSCBC fill (e.g. ambient air beside the
+    // injector).  Index = 2*dim + side (xlo, xhi, ylo, yhi, zlo, zhi).
+    int nscbc_patch_on[6] = {0, 0, 0, 0, 0, 0};
+    Set::Scalar nscbc_patch_lo[6][3] = {}, nscbc_patch_hi[6][3] = {}, nscbc_patch_mdot[6] = {};
+    // [2026-12-17] nscbc.<face>.backflow_T (> 0 enables; default 0 = off): pressure-outlet BACKFLOW rule.  Ghost cells
+    // of that NSCBC face whose boundary cell has INWARD normal velocity keep the NSCBC pressure (per-phase internal
+    // energies) and velocity, but get the per-phase densities of temperature backflow_T, m_k = (E_k - alpha_k pi_k) /
+    // (cv_k T): the entropy of entrained gas is not carried by any interior wave, so without this it drifts (rocket
+    // feed run: the top-face entrainment went to rho 1e-5, T 3300).  Applied before the injector patch.
+    Set::Scalar nscbc_backflow_T[6] = {0, 0, 0, 0, 0, 0};
 
 
     Set::Scalar c_max = 0.0;

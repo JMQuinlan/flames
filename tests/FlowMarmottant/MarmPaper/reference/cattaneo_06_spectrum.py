@@ -38,8 +38,11 @@ def _uniform(t, R, t0, t1):
     t, R = np.asarray(t)[m], np.asarray(R)[m]
     o = np.argsort(t); t, R = t[o], R[o]
     dt = float(np.median(np.diff(t)))
-    n = int(np.floor((min(t1, t[-1]) - max(t0, t[0])) / dt)) + 1
-    tu = max(t0, t[0]) + dt * np.arange(n)
+    # the grid starts on the record's first sample inside the window: a grid offset from the samples would
+    # interpolate linearly between them and damp a component at f by cos(pi f dt) (-19 % at 5 samples per period)
+    s0 = t[np.searchsorted(t, t0 - 1e-6 * dt)] if t0 > t[0] else t[0]
+    n = int(np.floor((min(t1, t[-1]) - s0) / dt + 1e-9)) + 1
+    tu = s0 + dt * np.arange(n)
     return tu, np.interp(tu, t, R), dt
 
 
@@ -130,16 +133,18 @@ def _spectrum_figure(sig, t0, t1, stem, fmts):
     name = {"exp": "Experiment", "mod": "Cattaneo model", "sim": "Simulation"}
     fig, ax = plt.subplots(figsize=(STYLE["width"], STYLE["spec_height"]))
     amax = 0.0; rows = []
-    for lab, t, x, _ in sig:
-        k = key.get(lab, "sim"); st = dict(STYLE[k])
+    for lab, t, x, sst in sig:
+        k = key.get(lab, "sim"); st = dict(STYLE[k]); nm = name[k]
+        if sst and "_name" in sst:            # caller's own legend name and style (07Exp); else the 06 set
+            st.update({q: v for q, v in sst.items() if q != "_name"}); nm = sst["_name"]
         tu, xu, dt = _uniform(t, x, t0, t1)
         f, A = amplitude_spectrum(tu, xu)
         m = f / FD <= SPEC["fmax"] + 1e-9
         if st.get("marker"):      # markers only at the harmonic peaks (grey-scale key)
             st["markevery"] = [int(np.argmax(np.where(np.abs(f[m] / FD - h) <= 0.1, A[m], -1))) for h in (1, 2, 3)]
-        ax.semilogy(f[m] / FD, A[m], label=name[k], **st)
+        ax.semilogy(f[m] / FD, A[m], label=nm, **st)
         amax = max(amax, A[m][f[m] > 0.2 * FD].max())
-        rows.append((name[k], [_peak_at(f, A, fr) for fr in SPEC["marks"]], dt))
+        rows.append((nm, [_peak_at(f, A, fr) for fr in SPEC["marks"]], dt))
     ax.xaxis.set_major_locator(MultipleLocator(1.0)); ax.xaxis.set_minor_locator(MultipleLocator(0.25))
     ax.tick_params(axis="x", which="minor", length=1.8)
     ax.grid(True, axis="x", which="major", color="0.72", lw=0.7, ls="-", zorder=0)
@@ -246,13 +251,17 @@ def _time_figures(ts, xs, te, toff, t0, stem, fmts):
     _save(fig, stem + "_surface", fmts, pad=0.04)
 
 
-def spectrum_figures(a, C, plotdir, figdir, case_tag):
-    """<stem>_spectrum, <stem>_spectrum_heatmap, <stem>_spectrum_wire, <stem>_spectrum_surface (EPS + PNG by default)."""
+def spectrum_figures(a, C, plotdir, figdir, case_tag, signals=None, fd=None):
+    """<stem>_spectrum, <stem>_spectrum_heatmap, <stem>_spectrum_wire, <stem>_spectrum_surface (EPS + PNG by default).
+    signals: [(label, t_sim [s], R/R0, style)] in place of the 06 set (experiment first if any, then the simulation);
+    fd: drive frequency [Hz] (f_d of every axis; default cc.F_DRIVE)."""
+    global FD
+    FD = fd or cc.F_DRIVE
     fmts = a.formats.split(",") if a.formats else list(cc.FIG["formats"])
     toff = -a.exp_shift                                          # paper t [us] = t_sim [us] + toff
     w0, w1 = (x - toff for x in a.spec_window)                   # window on the simulation axis [us]
     with plt.rc_context(_rc()):
-        sig = _signals(a, C, plotdir, case_tag)
+        sig = signals if signals is not None else _signals(a, C, plotdir, case_tag)
         t1 = min(min(s[1][-1] for s in sig), w1 * 1e-6)          # common window: cut to the shortest record
         t0 = w0 * 1e-6
         if t1 - t0 < 3.0 / FD:
