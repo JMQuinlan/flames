@@ -722,10 +722,10 @@ def main(case_tag, deck, default_output, stem, zoom_default, add_args=None, post
                                sim_shift=a.sim_shift)
         if not a.no_modes:
             shape_mode_figures(a, plotdir, figdir, sim, toff=toff + a.sim_shift, C=C)
+    if post is not None:                              # comparison figures before the (long) GIFs, so a GIF failure or
+        post(a, C, plotdir, figdir, sim)              # a job killed while rendering them cannot take them out
     if a.gif:
         _gif.make_gifs(a, C, case_tag, plotdir, figdir, sim["geom"] if sim else (a.geom or geometry(plotdir)), sim=sim)
-    if post is not None:
-        post(a, C, plotdir, figdir, sim)
     import marmpaper_bundle
     marmpaper_bundle.bundle(figdir, a.stem, [plotdir])
 

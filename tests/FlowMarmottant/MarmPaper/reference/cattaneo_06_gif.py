@@ -22,8 +22,8 @@ Outputs (<figdir>/<stem>...):
                   (thin, dark), eta contour (thick, white-cased), substrate at the bottom: the flow into the jet and
                   along the wall.
   _bubble3d_side.gif (--gif-3d, full only) level side view, substrate at the bottom (06Exp).
-  Every GIF is also written for the eta = 0.35 level (gas side of the diffuse band): <name>_eta035.gif, blue
-  isosurface / blue contour, "eta = 0.35" next to the time stamp (GIF iso_levels).
+  GIFs and the comparison figures (fig1, v0076, ed3) are drawn at the eta = 0.5 interface (GIF iso_levels; adding
+  0.35 there writes the gas-side band level too, blue, files ending _eta035).
   Frames are kept as PNG and EPS in <figdir>/<stem>_gif_frames/<name>/
   (both go into the results tar, marmpaper_bundle).  --sim-shift moves the simulation time (frame times, R_vol curve) only.
 
@@ -69,9 +69,9 @@ GIF = dict(cmap="RdBu_r", bad="0.72", iface_color="k", iface_lw=2.0, p_contour_l
            font=12.0,            # every GIF text (titles, time stamp, axes, ticks, legend, colour bar); FIG is 9 pt
            crop_pad=10,          # px kept around the union of all frames' content (one crop for every frame)
            side_elev=0.0, side_azim=45.0, wall_color="0.80", wall_edge="0.35",
-           # every GIF is written for each interface level: eta = 0.5 (the interface, coated-bubble orange / black
-           # contour) and eta = 0.35 (gas side of the diffuse band, blue; files end in _eta035)
-           iso_levels=(0.5, 0.35), iso_surface={0.35: "#3D7FD6"}, iso_contour={0.35: "#0B4FA8"},
+           # interface levels drawn by the GIFs and comparison figures: eta = 0.5 (the interface, coated-bubble
+           # orange / black contour); (0.5, 0.35) adds the gas side of the diffuse band (blue; files end in _eta035)
+           iso_levels=(0.5,), iso_surface={0.35: "#3D7FD6"}, iso_contour={0.35: "#0B4FA8"},
            # ucut (2-D velocity cut): speed |u| on a light-to-dark sequential map (prints as a grey ramp), in-plane
            # streamlines with arrows (thin, dark) and the eta contour (thick, white-cased) on top
            u_cmap="YlGnBu", u_cmap_range=(0.0, 0.92), stream_lw=0.55, stream_color="0.10", stream_density=1.25,

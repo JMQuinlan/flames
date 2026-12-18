@@ -29,9 +29,9 @@ Outputs (<figdir>/<stem>..., .png + .eps; time = simulation time, burst start = 
   _spectrum, _spectrum_heatmap, _spectrum_wire, _spectrum_surface   |R/R0| spectra against f/f_d (f_d = 100 kHz) over
                           the common window of video and simulation (cattaneo_06_spectrum); up to 2.5 f_d, the
                           Nyquist frequency of the 500k FPS video
-  _v0076, _v0076_overlay (+ _eta035)   video frames against the simulation at the same time about the jet, one to one
+  _v0076, _v0076_overlay   video frames against the simulation at the same time about the jet, one to one
                           (cattaneo_06_v0076)
-  GIFs (cattaneo_06_gif): _bubble3d, _bubble_pcut, _bubble_ucut, _bubble3d_cutshell, _bubble3d_side (+ _eta035)
+  GIFs (cattaneo_06_gif): _bubble3d, _bubble_pcut, _bubble_ucut, _bubble3d_cutshell, _bubble3d_side (eta = 0.5 only)
 Not made here: the Cattaneo et al. Fig. 1 / Extended Data Fig. 3 frame comparisons and the Cattaneo-model curves
 (a coated 2.95 um bubble at 1 MHz; not this bubble), the gas-thermodynamics figure.
 Video frames: APS Gallery of Fluid Motion V0076 -- credit the authors; check the licence before publication.
@@ -300,16 +300,16 @@ def main():
             A = sch20_analysis.Sch20Analysis(a.input, plotdir, case="Driven", coated=False, stem=a.stem + "_sch20",
                                              out_dir=figdir, nproc=a.nproc, verbose=False, style=dict(cc.MODES_STYLE))
             cc.shape_mode_figures(a, plotdir, figdir, dict(sim, A=A), toff=0.0, C=C)
-        except Exception as exc:                                      # keep the other figures going
-            print("  [warn] shape modes failed: %s" % exc)
+        except Exception:                                             # keep the other figures going
+            import traceback
+            print("  [modes] FAILED, the other figures continue:"); traceback.print_exc()
 
-    # ---- pressure map ------------------------------------------------------------------------ #
-    if not a.no_pmap:
+    # ---- comparison figures, each on its own (a failure prints its traceback, the rest still run) ---- #
+    def _pmap():
         Fp = [fr for fr in F if fr["t"] <= t_end + 1e-12]
         x06.pressure_map(Fp, C, a.pmap_rmax * C.R0, 0.0, os.path.join(figdir, a.stem + "_pmap"), fmts, xlim=xlim)
 
-    # ---- spectrum ---------------------------------------------------------------------------- #
-    if not a.no_spectrum:
+    def _spectrum():
         SP.SPEC.update(fmax=2.5, marks=(0.5, 1.0, 1.5, 2.0))           # 500k FPS video: Nyquist 2.5 f_d
         sig = []
         if len(tv):
@@ -326,14 +326,19 @@ def main():
             a.spec_window = (w0 * 1e6, min(t_end, tv[-1] if len(tv) else t_end) * 1e6)
         SP.spectrum_figures(a, C, plotdir, figdir, None, signals=sig, fd=f)
 
-    # ---- video frames ------------------------------------------------------------------------ #
-    if not a.no_v0076:
+    def _v0076():
         if jet is None:
-            print("  [v0076] no jet time: skipped (--v0076-jet T)")
-        else:
-            VV.V["f_sim"] = f
-            a.v0076_jet = jet * 1e6
-            VV.v0076_figures(a, C, plotdir, figdir)
+            print("  [v0076] no jet time: skipped (--v0076-jet T)"); return
+        VV.V["f_sim"] = f
+        a.v0076_jet = jet * 1e6
+        VV.v0076_figures(a, C, plotdir, figdir)
+
+    if not a.no_pmap:
+        x06._stage("pmap", _pmap)
+    if not a.no_spectrum:
+        x06._stage("spectrum", _spectrum)
+    if not a.no_v0076:
+        x06._stage("v0076", _v0076)
 
     # ---- GIFs -------------------------------------------------------------------------------- #
     if a.gif:

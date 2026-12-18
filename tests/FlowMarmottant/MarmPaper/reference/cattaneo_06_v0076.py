@@ -4,10 +4,10 @@ cattaneo_06_v0076 -- the 06Exp bubble against the APS Gallery of Fluid Motion vi
 Supponen, "Jet formation of ultrasound-driven microbubbles near a substrate"; frames built by make_gallery_v0076.py
 into gallery_v0076.npz).  Same two figures as the Extended Data Fig. 3 (PEG hydrogel) and Fig. 1 comparisons:
 
-  <stem>_v0076[_eta035]          4 x 6 tiles: video frames, the simulation at the matched times, video, simulation;
+  <stem>_v0076                   4 x 6 tiles: video frames, the simulation at the matched times, video, simulation;
                                  the simulated eta isosurface shaded and semi-transparent (cattaneo_06_fig1
                                  surface_alpha) so the jet inside the bubble shows through
-  <stem>_v0076_overlay[_eta035]  2 x 6: the video frames with the simulated outline (silhouette) on top in red
+  <stem>_v0076_overlay           2 x 6: the video frames with the simulated outline (silhouette) on top in red
 
 What is compared (printed and to be said in the caption): the video bubble is an UNCOATED air bubble, R = 36 um, on
 GLASS, 30 kPa at 100 kHz; the 06Exp bubble is coated, R0 = 2.95 um, 142.3 kPa at 1 MHz.  Both are near resonance and

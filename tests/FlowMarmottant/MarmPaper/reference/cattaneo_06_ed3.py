@@ -8,9 +8,9 @@ modes; panels built by make_cattaneo2025_fig3.py into cattaneo2025_ed3.npz):
   c      l = 4, multiple conical collapses,        R0 5.83 um, 9.3 .. 10.2 us  -> 06Exp R0 sweep, R0 5.83
 A run gets every panel whose bubble is within 3 % of its R0 (--ed3 picks panels by name).
 
-Output (<figdir>/<stem>_ed3<panel>_overlay[_eta035].{png,eps}, full text width, FONT pt): 2 x 6 tiles as the paper,
+Output (<figdir>/<stem>_ed3<panel>_overlay.{png,eps}, full text width, FONT pt): 2 x 6 tiles as the paper,
 the 0.0 us frame then the ten frames 0.1 us apart, each the experimental frame (19.7 um, 13.9 px/um, no resampling)
-with the outline (silhouette) of the projected eta = 0.5 (or 0.35) isosurface drawn on top in red, the eta contour
+with the outline (silhouette) of the projected eta = 0.5 isosurface drawn on top in red, the eta contour
 on the midplane (the vertical plane through the gas centroid facing the camera) in cyan -- it shows a jet inside the
 bubble, which the silhouette cannot -- and the substrate
 as the white dashed line where the paper draws it.  Side view as cattaneo_06_fig1 (orthographic, level, 45 deg
