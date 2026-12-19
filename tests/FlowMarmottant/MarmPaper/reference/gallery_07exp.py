@@ -341,8 +341,9 @@ def main():
         x06._stage("v0076", _v0076)
 
     # ---- GIFs -------------------------------------------------------------------------------- #
-    if a.gif:
+    import marmpaper_bundle
+    if a.gif:                                         # bundle what exists now (the GIFs are the long part); the final
+        marmpaper_bundle.bundle(figdir, a.stem, [plotdir])          # bundle below replaces it
         G.make_gifs(a, C, None, plotdir, figdir, "full", sim=sim, model=(LAB["km"],) + tuple(models["km"]),
                     exp=(tv, Rvid))
-    import marmpaper_bundle
     marmpaper_bundle.bundle(figdir, a.stem, [plotdir])
