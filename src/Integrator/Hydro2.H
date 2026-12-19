@@ -525,6 +525,7 @@ protected:
     // internal + the new kinetic energy.  The rest of the face keeps its NSCBC fill (e.g. ambient air beside the
     // injector).  Index = 2*dim + side (xlo, xhi, ylo, yhi, zlo, zhi).
     int nscbc_patch_on[6] = {0, 0, 0, 0, 0, 0};
+    int ghost_rho_consistent = 1;   // [2026-12-19] FillGhost4BC STEP 7: KE from the true density (see Parse)
     Set::Scalar nscbc_patch_lo[6][3] = {}, nscbc_patch_hi[6][3] = {}, nscbc_patch_mdot[6] = {};
     // [2026-12-17] sponge.* ABSORBING LAYER (default off): within sponge.width of each face listed in sponge.faces the
     // state is relaxed, operator-split after the hyperbolic step, toward a quiescent reference (sponge.p, sponge.T,

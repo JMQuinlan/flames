@@ -346,6 +346,12 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         }
         pp_query_default("pref", value.pref, 0.0);          // reference pressure for Roe solver
         pp_query_default("small", value.small, 1.0E-8);     // small regularization value
+        // [2026-12-19] ghost_rho_consistent (default 1 since 2026-12-19, user-approved; 0 = old behaviour): FillGhost4BC STEP 7 rebuilds
+        // rho E = E0 + E1 + KE over the GROWN box (valid cells too).  Old: rho = max(arh0,small) + max(arh1,small), so a
+        // near-empty trace phase (arh_k << small) adds a phantom mass `small` and KE = M^2/2(rho+small) -> rho E loses
+        // KE*small/rho per call (uniform Mach-11 flow, small 1e-8: -55% p in 2e4 steps; rocket plume, small 1e-6: the
+        // pressure floor).  1: rho = max(arh0 + arh1, small), the density every other primitive update uses.
+        pp_query_default("ghost_rho_consistent", value.ghost_rho_consistent, 1);
         pp_query_default("cutoff", value.cutoff, 1.0E-8);   // eta cutoff value
         // REMOVED OPTIONS.  Decks that still set one get a warning and the key is ignored.
         // Full history (what each did, why it was dropped): claude_scratch/flag_audit.md.
@@ -9544,6 +9550,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
         const amrex::Box &ghostbox = mfi.growntilebox(nghost);
 
         // Capillary-energy closure inputs (see Hydro2.H).
+        const int grc_g = ghost_rho_consistent;   // [2026-12-19] see Parse
         const int marm_g = marmottant;
         const Set::Scalar sig_g = sigma, chi_g = marmottant_chi;
         const Set::Scalar Gb_g = marmottant_Gamma_buck;
@@ -9606,7 +9613,7 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 
             Set::Scalar arh0 = std::max(arh0_arr(i, j, k), small);
             Set::Scalar arh1 = std::max(arh1_arr(i, j, k), small);
-            rho(i, j, k) = arh0 + arh1;
+            rho(i, j, k) = grc_g ? std::max(arh0_arr(i, j, k) + arh1_arr(i, j, k), small) : arh0 + arh1;   // ghost_rho_consistent
 
             for (int d = 0; d < AMREX_SPACEDIM; ++d)
                 v(i, j, k, d) = M(i, j, k, d) / std::max(rho(i, j, k), small);

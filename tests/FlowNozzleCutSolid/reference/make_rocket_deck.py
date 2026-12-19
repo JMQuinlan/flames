@@ -86,8 +86,11 @@ FEED_NSCBC = "" if not FEED else (
     "# [feed, 2026-12-18] ...and along the RIGHT face above the jet (sponge.xhi.lo/hi: full strength for y >= 80,\n"
     "#   tapering to 0 by y = 60): run rocket_feed3 died at t = 562.9 from runaway INFLOW (|u| 13 -> 60, rho 0.004)\n"
     "#   through the right NSCBC face at y ~ 144 in the plume's mixing layer; the jet core (y < 60) is not braked.\n"
-    "sponge.on = 1\nsponge.faces = yhi xhi\nsponge.width = 20\nsponge.strength = 0.5\nsponge.p = %g\nsponge.T = %g\n"
-    "sponge.u = 0 0\nsponge.Y1 = 0 0 1\nsponge.xhi.lo = 0 80\nsponge.xhi.hi = 1e9 1e9\n" % (P_AMB, HI, MDOT_IN, P_AMB, P_AMB, T_AMB))
+    "#   [2026-12-19] ...and along the LEFT face above the nozzle wall (sponge.xlo.lo/hi: full strength for y >= 50, tapering\n"
+    "#   to 0 by y = 30, the nozzle interior untouched): rocket_feed6/7 died at t = 335.2 from runaway entrainment INFLOW\n"
+    "#   (u 1.7 -> 5, p 0.34 p_amb) through the left NSCBC face at y ~ 36; restart rocket_feed8 (t = 320) with it held u < 1.3.\n"
+    "sponge.on = 1\nsponge.faces = yhi xhi xlo\nsponge.width = 20\nsponge.strength = 0.5\nsponge.p = %g\nsponge.T = %g\n"
+    "sponge.u = 0 0\nsponge.Y1 = 0 0 1\nsponge.xhi.lo = 0 80\nsponge.xhi.hi = 1e9 1e9\nsponge.xlo.lo = 0 50\nsponge.xlo.hi = 1e9 1e9\n" % (P_AMB, HI, MDOT_IN, P_AMB, P_AMB, T_AMB))
 NUMERICS = ("# [feed, 2026-12-18] user's validated scheme: HLLC + MUSCL2 + RK3 (HLLE/minmod run rocket_feed1-4 lost total\n"
             "#   enthalpy in the M > 2.5 plume core until p hit the floor)\n"
             "integration.type    = RungeKutta\nintegration.rk.type = 3\nRiemann_Solver.type = hllc\nLimiter.type        = muscl2\n") if FEED else \
@@ -201,6 +204,7 @@ sigma   = 0.0
 Dv      = 0.0
 pref    = 0.0
 small   = 1e-6
+ghost_rho_consistent = 1   # [2026-12-19] FillGhost4BC KE from the true density (fixes the plume pressure floor)
 grav    = 0.0
 
 ### BOUNDARY CONDITIONS ###

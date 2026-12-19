@@ -64,8 +64,10 @@ _PLANES = {"xz": (0, 2, 1), "xy": (0, 1, 2), "yz": (1, 2, 0)}     # (horizontal,
 _AX = "xyz"
 
 # GIF look on top of cattaneo_06_common.FIG (fonts, colours, legend size).
+# [2026-12-19] size_bubble 4.3 -> 5.4 in wide: the pcut/ucut/bubble colour-bar ticks and label ran off the right edge
+#   (the bar ends at 3.87 in); the frames are cropped to their content afterwards (crop_pad), so no extra margin.
 GIF = dict(cmap="RdBu_r", bad="0.72", iface_color="k", iface_lw=2.0, p_contour_lw=0.5,
-           size_bubble=(4.3, 3.9), size_pair=(9.8, 4.0), size_3d=(4.0, 4.0), size_3dcut=(4.9, 4.2), dpi=150,
+           size_bubble=(5.4, 3.9), size_pair=(9.8, 4.0), size_3d=(4.0, 4.0), size_3dcut=(4.9, 4.2), dpi=150,
            font=12.0,            # every GIF text (titles, time stamp, axes, ticks, legend, colour bar); FIG is 9 pt
            crop_pad=10,          # px kept around the union of all frames' content (one crop for every frame)
            side_elev=0.0, side_azim=45.0, wall_color="0.80", wall_edge="0.35",
