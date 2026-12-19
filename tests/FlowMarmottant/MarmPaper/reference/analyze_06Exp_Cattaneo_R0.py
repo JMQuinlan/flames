@@ -6,7 +6,7 @@ modes of Cattaneo et al. (2025) Fig. 3 / 3g and the jets of their Extended Data 
 
 The same outputs as analyze_06Exp_Cattaneo_HighPa.py (R(t) without an experiment -- these bubbles have no measured
 R(t) -- shape modes, pressure map, GIFs, bundle), plus
-  _ed3<panel>_overlay, _ed3<panel>_overlay_eta035   (cattaneo_06_ed3.py) the Extended Data Fig. 3 panel with this
+  _ed3<panel>_overlay   (cattaneo_06_ed3.py) the Extended Data Fig. 3 panel with this
                   bubble's R0 (b_par 3.31, b_con 4.46, c 5.83 um) with the simulated outline in red
 The Fig. 1 comparison is off (it is the 2.95 um bubble).  The radius-sweep summary against Fig. 3g is
 cattaneo_06_modes_R0.py (reads every sweep run).

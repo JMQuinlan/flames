@@ -1547,6 +1547,42 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
 
         // Primitive (density, momentum, pressure, eta) vs conservative (density, momentum, energy) BC path. Default 0 keeps the existing conservative
         pp_query_default("bc.primitive", value.bc_primitive, 0);
+        // [2026-12-17] sponge absorbing layer (Hydro2.H sponge.*), default off
+        pp_query_default("sponge.on", value.sponge.on, 0);
+        if (value.sponge.on)
+        {
+            pp_query_required("sponge.width", value.sponge.width);
+            pp_query_required("sponge.strength", value.sponge.strength);
+            pp_query_default("sponge.power", value.sponge.power, 2.0);
+            pp_query_required("sponge.p", value.sponge.p);
+            pp_query_required("sponge.T", value.sponge.T);
+            std::vector<Set::Scalar> uu; pp.queryarr("sponge.u", uu);
+            for (int d = 0; d < (int)uu.size() && d < AMREX_SPACEDIM; ++d) value.sponge.u[d] = uu[d];
+            std::vector<std::string> fl; pp.queryarr("sponge.faces", fl);
+            const char *fn[6] = {"xlo", "xhi", "ylo", "yhi", "zlo", "zhi"};
+            for (const auto &f : fl)
+            {
+                bool ok = false;
+                for (int q = 0; q < 2 * AMREX_SPACEDIM; ++q) if (f == fn[q]) { value.sponge.face[q] = 1; ok = true; }
+                if (!ok) Util::Abort(INFO, "sponge.faces: unknown face ", f);
+            }
+            for (int q = 0; q < 2 * AMREX_SPACEDIM; ++q)    // [2026-12-18] optional transverse extent (Hydro2.H)
+            {
+                std::vector<Set::Scalar> lo, hi;
+                pp.queryarr((std::string("sponge.") + fn[q] + ".lo").c_str(), lo);
+                pp.queryarr((std::string("sponge.") + fn[q] + ".hi").c_str(), hi);
+                if ((!lo.empty() && (int)lo.size() != AMREX_SPACEDIM) || (!hi.empty() && (int)hi.size() != AMREX_SPACEDIM))
+                    Util::Abort(INFO, "sponge.", fn[q], ".lo/.hi need AMREX_SPACEDIM entries");
+                for (int d = 0; d < (int)lo.size(); ++d) value.sponge.blo[q][d] = lo[d];
+                for (int d = 0; d < (int)hi.size(); ++d) value.sponge.bhi[q][d] = hi[d];
+                if (!lo.empty() || !hi.empty()) Util::Message(INFO, "sponge on ", fn[q], " limited to a transverse box");
+            }
+            pp.queryarr("sponge.Y0", value.sponge.Y0);
+            pp.queryarr("sponge.Y1", value.sponge.Y1);
+            if (!(value.sponge.width > 0.0) || !(value.sponge.strength > 0.0) || !(value.sponge.T > 0.0))
+                Util::Abort(INFO, "sponge.width, sponge.strength, sponge.T must be > 0");
+            Util::Message(INFO, "sponge layer: width ", value.sponge.width, " strength ", value.sponge.strength, " p ", value.sponge.p, " T ", value.sponge.T);
+        }
 
         // Initialize boundary conditions based on whether NSCBC is used
         Util::Message(INFO, "uses_nscbc=", uses_nscbc);
@@ -1588,12 +1624,6 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                         if (ty.empty() || ty == "none")
                             Util::Abort(INFO, pre, ": the face must be an NSCBC face (nscbc.", fn[f], ".type)");
                         Util::Message(INFO, "NSCBC injector patch on ", fn[f], ": mdot = ", value.nscbc_patch_mdot[f]);
-                    }
-                    for (int f = 0; f < 2 * AMREX_SPACEDIM; ++f)   // [2026-12-17] backflow temperature (Hydro2.H)
-                    {
-                        pp.query_default((std::string("nscbc.") + fn[f] + ".backflow_T").c_str(), value.nscbc_backflow_T[f], 0.0);
-                        if (value.nscbc_backflow_T[f] > 0.0)
-                            Util::Message(INFO, "NSCBC backflow temperature on ", fn[f], ": T = ", value.nscbc_backflow_T[f]);
                     }
                 }
             }
@@ -6609,6 +6639,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
                     solution_new[n][mfi].copy<amrex::RunOn::Host>(solution_old[n][mfi], mfi.validbox(), 0, mfi.validbox(), 0, solution_new[n].nComp());
     }
     if (chem.on) ReactChemistry(lev, dt);       // operator-split reaction step (the primitives are refreshed below)
+    if (sponge.on) ApplySponge(lev, dt);        // [2026-12-17] absorbing layer (operator-split, primitives refreshed below)
     if (energetic.on) ReactEnergetic(lev, dt);  // condensed reactant -> gas products (the relaxation follows below)
     // plastic relaxation of the elastic deformation (Favrie & Schmidmayer 2026); the released elastic energy becomes
     // internal energy at the re-initialisation inside the FillGhost4BC below
@@ -7782,6 +7813,79 @@ void Hydro2::AdvanceSolidTemperature(int lev, Set::Scalar time, Set::Scalar dt)
 // [2026-10-06] Default off.  Verified with the reactor and Chapman-Jouguet tests of tests/FlowChemistry.
 // Reactant -> product inside phase `chem.phase`; the heat of reaction goes into that phase's energy and into rho E
 // (sensible-energy convention, see Hydro2_Chem.H).  The reaction keeps sum(species) = phase mass exactly.
+// [2026-12-17] sponge absorbing layer (see Hydro2.H sponge.*)
+void Hydro2::ApplySponge(int lev, Set::Scalar dt)
+{
+    const auto plo = geom[lev].ProbLoArray(); const auto phi_ = geom[lev].ProbHiArray(); const auto dx = geom[lev].CellSizeArray();
+    const Set::Scalar W = sponge.width, A = sponge.strength, pw = sponge.power, pr = sponge.p, Tr = sponge.T;
+    const Set::Scalar g0 = eos0.Gamma(), g1 = eos1.Gamma(), pi0 = eos0.P0(), pi1 = eos1.P0(), cv0 = eos0.Cv(), cv1 = eos1.Cv();
+    const Set::Scalar rk0 = (pr + pi0) / (cv0 * (g0 - 1.0) * Tr), rk1 = (pr + pi1) / (cv1 * (g1 - 1.0) * Tr);   // pure-phase densities
+    const Set::Scalar ek0 = (pr + g0 * pi0) / (g0 - 1.0), ek1 = (pr + g1 * pi1) / (g1 - 1.0);                    // pure-phase rho e
+    const bool spon = species.on && species.mf[lev] != nullptr;
+    const int n0 = spon ? species.n0 : 0, n1 = spon ? species.n1 : 0;
+    const bool tY0 = spon && (int)sponge.Y0.size() == n0 && n0 > 0, tY1 = spon && (int)sponge.Y1.size() == n1 && n1 > 0;
+    for (amrex::MFIter mfi(*eta_mf[lev], false); mfi.isValid(); ++mfi)
+    {
+        if (cutsolid.Skip(lev, mfi)) continue;
+        const amrex::Box &vb = mfi.validbox();
+        auto eta = eta_mf[lev]->const_array(mfi);
+        auto r0 = rho_eta0_mf[lev]->array(mfi); auto r1 = rho_eta1_mf[lev]->array(mfi);
+        auto M = momentum_mf[lev]->array(mfi); auto E = energy_per_vol_mf[lev]->array(mfi);
+        auto E0 = energy0_mf[lev]->array(mfi); auto E1 = energy1_mf[lev]->array(mfi);
+        amrex::Array4<Set::Scalar> sp; if (spon) sp = species.mf[lev]->array(mfi);
+        const auto lo = amrex::lbound(vb), hi = amrex::ubound(vb);
+        for (int k = lo.z; k <= hi.z; ++k) for (int j = lo.y; j <= hi.y; ++j) for (int i = lo.x; i <= hi.x; ++i)
+        {
+            const int id[3] = {i, j, k};
+            Set::Scalar sig = 0.0;
+            Set::Scalar xcs[3] = {0, 0, 0};
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) xcs[d] = plo[d] + (id[d] + 0.5) * dx[d];
+            for (int d = 0; d < AMREX_SPACEDIM; ++d)
+            {
+                const Set::Scalar xc = xcs[d];
+                for (int sd = 0; sd < 2; ++sd)
+                {
+                    if (!sponge.face[2 * d + sd]) continue;
+                    const Set::Scalar dist = (sd == 0) ? xc - plo[d] : phi_[d] - xc;
+                    if (!(dist < W)) continue;
+                    Set::Scalar s2 = 0.0;      // [2026-12-18] transverse distance outside sponge.<face>.lo/.hi
+                    for (int d2 = 0; d2 < AMREX_SPACEDIM; ++d2)
+                    {
+                        if (d2 == d) continue;
+                        const Set::Scalar o = std::max(std::max(sponge.blo[2 * d + sd][d2] - xcs[d2], xcs[d2] - sponge.bhi[2 * d + sd][d2]), 0.0);
+                        s2 += o * o;
+                    }
+                    Set::Scalar sg = A * std::pow((W - dist) / W, pw);
+                    if (s2 > 0.0) { const Set::Scalar st = std::sqrt(s2); sg = (st < W) ? sg * std::pow((W - st) / W, pw) : 0.0; }
+                    sig = std::max(sig, sg);
+                }
+            }
+            if (!(sig > 0.0)) continue;
+            const Set::Scalar f = 1.0 - std::exp(-sig * dt);
+            const Set::Scalar a0 = std::min(std::max(eta(i, j, k), 0.0), 1.0), a1 = 1.0 - a0;
+            const Set::Scalar m0o = r0(i, j, k), m1o = r1(i, j, k);
+            const Set::Scalar m0 = m0o + f * (a0 * rk0 - m0o), m1 = m1o + f * (a1 * rk1 - m1o);
+            const Set::Scalar rho = std::max(m0 + m1, small);
+            r0(i, j, k) = m0; r1(i, j, k) = m1;
+            E0(i, j, k) += f * (a0 * ek0 - E0(i, j, k));
+            E1(i, j, k) += f * (a1 * ek1 - E1(i, j, k));
+            Set::Scalar ke = 0.0;
+            for (int d = 0; d < AMREX_SPACEDIM; ++d)
+            {
+                M(i, j, k, d) += f * (rho * sponge.u[d] - M(i, j, k, d));
+                ke += M(i, j, k, d) * M(i, j, k, d);
+            }
+            E(i, j, k) = E0(i, j, k) + E1(i, j, k) + 0.5 * ke / rho;
+            if (spon)
+            {
+                const Set::Scalar s0 = (m0o > 0.0) ? m0 / m0o : 0.0, s1 = (m1o > 0.0) ? m1 / m1o : 0.0;
+                for (int c = 0; c < n0; ++c) { sp(i, j, k, c) *= s0; if (tY0) sp(i, j, k, c) += f * (sponge.Y0[c] * m0 - sp(i, j, k, c)); }
+                for (int c = 0; c < n1; ++c) { sp(i, j, k, n0 + c) *= s1; if (tY1) sp(i, j, k, n0 + c) += f * (sponge.Y1[c] * m1 - sp(i, j, k, n0 + c)); }
+            }
+        }
+    }
+}
+
 void Hydro2::ReactChemistry(int lev, Set::Scalar dt)
 {
     if (chem.pele)      // finite-rate mechanism (Hydro2_Pele.H): constant-volume reactor in every valid cell
@@ -9147,59 +9251,6 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
 
         // Update density_mf from rho_total
         amrex::MultiFab::Copy(*density_mf[lev], rho_total, 0, 0, 1, nghost);
-
-        // [2026-12-17] backflow temperature on NSCBC faces (nscbc.<face>.backflow_T, default off; see Hydro2.H)
-        for (int f = 0; f < 2 * AMREX_SPACEDIM; ++f)
-        {
-            if (!(nscbc_backflow_T[f] > 0.0)) continue;
-            const int pd = f / 2, ps = f % 2;
-            if (geom[lev].isPeriodic(pd)) continue;
-            const amrex::Box dom = geom[lev].Domain();
-            int dl[3] = {0, 0, 0}, dh[3] = {0, 0, 0};
-            for (int d = 0; d < AMREX_SPACEDIM; ++d) { dl[d] = dom.smallEnd(d); dh[d] = dom.bigEnd(d); }
-            const int dl0 = dl[0], dl1 = dl[1], dl2 = dl[2], dh0 = dh[0], dh1 = dh[1], dh2 = dh[2];
-            const Set::Scalar Tb = nscbc_backflow_T[f];
-            const Set::Scalar cv0b = eos0.Cv(), cv1b = eos1.Cv(), pi0b = eos0.P0(), pi1b = eos1.P0();
-            const Set::Scalar sm = small;
-#ifdef AMREX_USE_OMP
-#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
-#endif
-            for (amrex::MFIter mfi(*eta_mf[lev], false); mfi.isValid(); ++mfi)
-            {
-                const amrex::Box gb = mfi.growntilebox(nghost);
-                auto eta = eta_mf[lev]->array(mfi);
-                auto r0 = rho_eta0_mf[lev]->array(mfi);
-                auto r1 = rho_eta1_mf[lev]->array(mfi);
-                auto rt = density_mf[lev]->array(mfi);
-                auto M = momentum_mf[lev]->array(mfi);
-                auto E = energy_per_vol_mf[lev]->array(mfi);
-                auto E0 = energy0_mf[lev]->array(mfi);
-                auto E1 = energy1_mf[lev]->array(mfi);
-                amrex::ParallelFor(gb, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
-                    const int idx[3] = {i, j, k};
-                    const int lo3[3] = {dl0, dl1, dl2}, hi3[3] = {dh0, dh1, dh2};
-                    if (ps == 0 ? idx[pd] >= lo3[pd] : idx[pd] <= hi3[pd]) return;     // ghost of this face only
-                    for (int d = 0; d < AMREX_SPACEDIM; ++d)
-                        if (d != pd && (idx[d] < lo3[d] || idx[d] > hi3[d])) return;
-                    int b[3] = {i, j, k};
-                    b[pd] = (ps == 0) ? lo3[pd] : hi3[pd];
-                    const Set::Scalar un_b = M(b[0], b[1], b[2], pd) / amrex::max(rt(b[0], b[1], b[2]), sm);
-                    if (!(ps == 0 ? un_b > 0.0 : un_b < 0.0)) return;                // only where gas flows IN
-                    const Set::Scalar a0 = amrex::min(amrex::max(eta(i, j, k), 0.0), 1.0), a1 = 1.0 - a0;
-                    const Set::Scalar rold = amrex::max(rt(i, j, k), sm);
-                    const Set::Scalar m0n = amrex::max(E0(i, j, k) - a0 * pi0b, 0.0) / (cv0b * Tb);
-                    const Set::Scalar m1n = amrex::max(E1(i, j, k) - a1 * pi1b, 0.0) / (cv1b * Tb);
-                    const Set::Scalar rnew = amrex::max(m0n + m1n, sm);
-                    Set::Scalar ke_old = 0.0;
-                    for (int d = 0; d < AMREX_SPACEDIM; ++d) ke_old += M(i, j, k, d) * M(i, j, k, d);
-                    ke_old *= 0.5 / rold;
-                    const Set::Scalar sc = rnew / rold;
-                    for (int d = 0; d < AMREX_SPACEDIM; ++d) M(i, j, k, d) *= sc;                 // keep the velocity
-                    r0(i, j, k) = m0n; r1(i, j, k) = m1n; rt(i, j, k) = rnew;
-                    E(i, j, k) = E(i, j, k) - ke_old + ke_old * sc;                              // KE scales with rho
-                });
-            }
-        }
 
         // [2026-12-17] fixed-mass-flux injector patches (nscbc.<face>.patch.*, default off): overwrite this face's
         // NSCBC ghosts inside the patch box with the injector state (see Hydro2.H).

@@ -72,11 +72,26 @@ FEED_NSCBC = "" if not FEED else (
     "#   carries the fixed-mass-flux INJECTOR PATCH over the nozzle inlet 0 <= y <= hi (nscbc.xlo.patch, 2026-12-17);\n"
     "#   nscbc.supersonic_outflow: no incoming-wave relaxation where the outflow is supersonic (the starting blast)\n"
     "nscbc.supersonic_outflow = 1\n"
+    "#   supersonic_mach 0.9: switch BEFORE M = 1 -- the relaxed wave is divided by (u - a) -> 0 as M -> 1 (run\n"
+    "#   rocket_feed2 died at t = 444.3 with the right-face outflow at M 0.91-1.02)\n"
+    "nscbc.supersonic_mach = 0.9\n"
     "nscbc.xlo.type     = outflow\nnscbc.xlo.target_p = %g\nnscbc.xlo.target_u = 0.0\nnscbc.xlo.target_v = 0.0\n"
     "nscbc.xlo.sigma    = 0.5\nnscbc.xlo.beta     = 0.5\n"
     "nscbc.xlo.patch.on   = 1\nnscbc.xlo.patch.lo   = -1.0 -1.0\nnscbc.xlo.patch.hi   = 1.0 %g\nnscbc.xlo.patch.mdot = %.6f\n"
     "nscbc.yhi.type     = outflow\nnscbc.yhi.target_p = %g\nnscbc.yhi.target_u = 0.0\nnscbc.yhi.target_v = 0.0\n"
-    "nscbc.yhi.sigma    = 0.5\nnscbc.yhi.beta     = 0.5\n" % (P_AMB, HI, MDOT_IN, P_AMB))
+    "nscbc.yhi.sigma    = 0.5\nnscbc.yhi.beta     = 0.5\n"
+    "# [feed, 2026-12-17] SPONGE along the top face: the plume's entrainment pulled SUPERSONIC inflow through the NSCBC\n"
+    "#   top (K ~ 1 - M^2 < 0 -> the face drives p away from p_amb; run rocket_feed1 went to rho 1e-5, T 5500 at y = 192).\n"
+    "#   The outer 20 cells relax to still 1 atm air (sponge.*), so the NSCBC face only sees slow ambient gas.\n"
+    "# [feed, 2026-12-18] ...and along the RIGHT face above the jet (sponge.xhi.lo/hi: full strength for y >= 80,\n"
+    "#   tapering to 0 by y = 60): run rocket_feed3 died at t = 562.9 from runaway INFLOW (|u| 13 -> 60, rho 0.004)\n"
+    "#   through the right NSCBC face at y ~ 144 in the plume's mixing layer; the jet core (y < 60) is not braked.\n"
+    "sponge.on = 1\nsponge.faces = yhi xhi\nsponge.width = 20\nsponge.strength = 0.5\nsponge.p = %g\nsponge.T = %g\n"
+    "sponge.u = 0 0\nsponge.Y1 = 0 0 1\nsponge.xhi.lo = 0 80\nsponge.xhi.hi = 1e9 1e9\n" % (P_AMB, HI, MDOT_IN, P_AMB, P_AMB, T_AMB))
+NUMERICS = ("# [feed, 2026-12-18] user's validated scheme: HLLC + MUSCL2 + RK3 (HLLE/minmod run rocket_feed1-4 lost total\n"
+            "#   enthalpy in the M > 2.5 plume core until p hit the floor)\n"
+            "integration.type    = RungeKutta\nintegration.rk.type = 3\nRiemann_Solver.type = hllc\nLimiter.type        = muscl2\n") if FEED else \
+    "Riemann_Solver.type = hlle\nLimiter.type        = minmod\n"
 deck = f"""#@ [2d]
 #@ exe=hydro2
 #@ dim=2
@@ -239,9 +254,7 @@ apply_weight          = 0
 apply_vaporization    = 0
 ablation.on = 0
 
-Riemann_Solver.type = hlle
-Limiter.type        = minmod
-
+{NUMERICS}
 ### CHEMISTRY ###
 species.on = 1
 species.phase1.names = Fuel Product Air

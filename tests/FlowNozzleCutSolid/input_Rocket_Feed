@@ -118,6 +118,9 @@ grav    = 0.0
 #   carries the fixed-mass-flux INJECTOR PATCH over the nozzle inlet 0 <= y <= hi (nscbc.xlo.patch, 2026-12-17);
 #   nscbc.supersonic_outflow: no incoming-wave relaxation where the outflow is supersonic (the starting blast)
 nscbc.supersonic_outflow = 1
+#   supersonic_mach 0.9: switch BEFORE M = 1 -- the relaxed wave is divided by (u - a) -> 0 as M -> 1 (run
+#   rocket_feed2 died at t = 444.3 with the right-face outflow at M 0.91-1.02)
+nscbc.supersonic_mach = 0.9
 nscbc.xlo.type     = outflow
 nscbc.xlo.target_p = 0.1
 nscbc.xlo.target_u = 0.0
@@ -134,6 +137,22 @@ nscbc.yhi.target_u = 0.0
 nscbc.yhi.target_v = 0.0
 nscbc.yhi.sigma    = 0.5
 nscbc.yhi.beta     = 0.5
+# [feed, 2026-12-17] SPONGE along the top face: the plume's entrainment pulled SUPERSONIC inflow through the NSCBC
+#   top (K ~ 1 - M^2 < 0 -> the face drives p away from p_amb; run rocket_feed1 went to rho 1e-5, T 5500 at y = 192).
+#   The outer 20 cells relax to still 1 atm air (sponge.*), so the NSCBC face only sees slow ambient gas.
+# [feed, 2026-12-18] ...and along the RIGHT face above the jet (sponge.xhi.lo/hi: full strength for y >= 80,
+#   tapering to 0 by y = 60): run rocket_feed3 died at t = 562.9 from runaway INFLOW (|u| 13 -> 60, rho 0.004)
+#   through the right NSCBC face at y ~ 144 in the plume's mixing layer; the jet core (y < 60) is not braked.
+sponge.on = 1
+sponge.faces = yhi xhi
+sponge.width = 20
+sponge.strength = 0.5
+sponge.p = 0.1
+sponge.T = 1
+sponge.u = 0 0
+sponge.Y1 = 0 0 1
+sponge.xhi.lo = 0 80
+sponge.xhi.hi = 1e9 1e9
 nscbc.xhi.type     = outflow
 nscbc.xhi.target_p = 0.1
 nscbc.xhi.target_u = 0.0
@@ -186,8 +205,12 @@ apply_weight          = 0
 apply_vaporization    = 0
 ablation.on = 0
 
-Riemann_Solver.type = hlle
-Limiter.type        = minmod
+# [feed, 2026-12-18] user's validated scheme: HLLC + MUSCL2 + RK3 (HLLE/minmod run rocket_feed1-4 lost total
+#   enthalpy in the M > 2.5 plume core until p hit the floor)
+integration.type    = RungeKutta
+integration.rk.type = 3
+Riemann_Solver.type = hllc
+Limiter.type        = muscl2
 
 ### CHEMISTRY ###
 species.on = 1

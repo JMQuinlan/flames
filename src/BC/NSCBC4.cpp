@@ -36,8 +36,7 @@ void NSCBC4::Parse(NSCBC4 &value, IO::ParmParse &pp)
     pp.query_default("nscbc.ghost_mode", value.ghost_mode, 3);
     // [2026-12-17] supersonic outflow: no incoming-wave relaxation where the outward normal Mach >= supersonic_mach (NSCBC4.H)
     pp.query_default("nscbc.supersonic_outflow", value.supersonic_outflow, 0);
-    pp.query_default("nscbc.supersonic_mach", value.supersonic_mach, 1.0);
-    pp.query_default("nscbc.K_mach_max", value.K_mach_max, 0.0);   // [2026-12-17] cap |M| in K (NSCBC4.H)  // 3=1st-order LODI+linear ghosts (default; see NSCBC4.H); 0=legacy layered (|R|>1 at grid scale)
+    pp.query_default("nscbc.supersonic_mach", value.supersonic_mach, 1.0);  // 3=1st-order LODI+linear ghosts (default; see NSCBC4.H); 0=legacy layered (|R|>1 at grid scale)
 
     // Parse boundary parameters for each face
     value.params_xlo = ParseFace(pp, "nscbc.xlo");

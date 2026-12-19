@@ -438,6 +438,7 @@ protected:
     // CHEMISTRY on the species (default off; chem.on).  Native one-step Arrhenius backend.  See Hydro2_Chem.H.
     Chem chem;
     void ReactChemistry(int lev, Set::Scalar dt);
+    void ApplySponge(int lev, Set::Scalar dt);   // [2026-12-17] sponge.* absorbing layer (default off)
     // ENERGETIC MATERIAL (default off; energetic.on): reactant of phase 0 -> products of phase 1.  See Hydro2_Energetic.H.
     Energetic energetic;
     void ReactEnergetic(int lev, Set::Scalar dt);
@@ -525,12 +526,26 @@ protected:
     // injector).  Index = 2*dim + side (xlo, xhi, ylo, yhi, zlo, zhi).
     int nscbc_patch_on[6] = {0, 0, 0, 0, 0, 0};
     Set::Scalar nscbc_patch_lo[6][3] = {}, nscbc_patch_hi[6][3] = {}, nscbc_patch_mdot[6] = {};
-    // [2026-12-17] nscbc.<face>.backflow_T (> 0 enables; default 0 = off): pressure-outlet BACKFLOW rule.  Ghost cells
-    // of that NSCBC face whose boundary cell has INWARD normal velocity keep the NSCBC pressure (per-phase internal
-    // energies) and velocity, but get the per-phase densities of temperature backflow_T, m_k = (E_k - alpha_k pi_k) /
-    // (cv_k T): the entropy of entrained gas is not carried by any interior wave, so without this it drifts (rocket
-    // feed run: the top-face entrainment went to rho 1e-5, T 3300).  Applied before the injector patch.
-    Set::Scalar nscbc_backflow_T[6] = {0, 0, 0, 0, 0, 0};
+    // [2026-12-17] sponge.* ABSORBING LAYER (default off): within sponge.width of each face listed in sponge.faces the
+    // state is relaxed, operator-split after the hyperbolic step, toward a quiescent reference (sponge.p, sponge.T,
+    // sponge.u): U <- U_ref + (U - U_ref) exp(-sigma dt), sigma = sponge.strength ((W - d)/W)^sponge.power (d = distance
+    // to the face).  Relaxed: per-phase partial densities m_k = alpha_k (p + pi_k)/(cv_k (gamma_k - 1) T), per-phase
+    // internal energies E_k = alpha_k (p + gamma_k pi_k)/(gamma_k - 1), momentum; rho E = E_0 + E_1 + KE; eta is NOT
+    // touched; species keep their mass fractions (rescaled with their phase) unless sponge.Y<k> gives a target
+    // composition of phase k.  Damps vortices / entrainment before they reach an NSCBC face (jet practice).
+    struct {
+        int on = 0; Set::Scalar width = 0.0, strength = 0.0, power = 2.0, p = 0.0, T = 0.0, u[3] = {0, 0, 0};
+        int face[6] = {0, 0, 0, 0, 0, 0};
+        std::vector<Set::Scalar> Y0, Y1;
+        // [2026-12-18] optional transverse extent of each face's layer, sponge.<face>.lo / .hi (coordinates, the
+        // face-normal entry is ignored; default: the whole face).  Outside [lo, hi] the layer tapers to zero over one
+        // sponge.width as ((W - s)/W)^sponge.power, s = distance from the box in the transverse directions.  Lets the
+        // right face of a jet run be sponged only above the jet so the core leaves through the bare NSCBC face.
+        Set::Scalar blo[6][3] = {{-1e300, -1e300, -1e300}, {-1e300, -1e300, -1e300}, {-1e300, -1e300, -1e300},
+                                 {-1e300, -1e300, -1e300}, {-1e300, -1e300, -1e300}, {-1e300, -1e300, -1e300}};
+        Set::Scalar bhi[6][3] = {{1e300, 1e300, 1e300}, {1e300, 1e300, 1e300}, {1e300, 1e300, 1e300},
+                                 {1e300, 1e300, 1e300}, {1e300, 1e300, 1e300}, {1e300, 1e300, 1e300}};
+    } sponge;
 
 
     Set::Scalar c_max = 0.0;

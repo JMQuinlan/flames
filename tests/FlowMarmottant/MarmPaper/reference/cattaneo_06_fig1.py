@@ -3,11 +3,12 @@
 cattaneo_06_fig1 -- the 06Exp bubble against the Cattaneo et al. (2025) high-speed frames (their Fig. 1c, 60 kPa,
 for 06Exp LowPa; Fig. 1d, 160 kPa, for 06Exp HighPa).  Full text width (6.5 in, FONT pt), PNG + EPS.
 
-Outputs (<figdir>/<stem>..., one set per interface level, eta = 0.5 and eta = 0.35 (files with _eta035)):
+Outputs (<figdir>/<stem>..., one set per interface level in GIF iso_levels, default eta = 0.5 only;
+         adding 0.35 writes _eta035 files too):
   _fig1          4 x 6 frames: experiment 3.5 .. 6.0 us, the simulation at the same times, experiment
                  9.5 .. 12.0 us, the simulation at those times.  Every frame is 20 um x 20 um at the same scale
                  (10 um scale bars), the substrate at the bottom as in the experiment.  The simulated bubble is the
-                 shaded eta isosurface (orange 0.5 / blue 0.35, as the GIFs), semi-transparent (F1 surface_alpha)
+                 shaded eta isosurface (orange 0.5, as the GIFs; blue for 0.35 if enabled), semi-transparent (F1 surface_alpha)
                  so a jet inside the bubble shows through, seen side-on like the microscope:
                  orthographic, level with the bubble, 45 deg between x and y (cattaneo_06_gif GIF side_elev /
                  side_azim), the substrate drawn as a grey band at its height below the bubble.

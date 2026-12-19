@@ -9,8 +9,8 @@ Outputs (<figdir>/<stem>..., .png + .eps; simulation time, burst start = 0):
   _modes_time, _modes_total, _modes_rebounds/   shape modes of the eta = 0.5 surface
   _pmap, _pmap_compact    p - p_inf against time and distance from the bubble centre
   _spectrum[_heatmap, _wire, _surface]          |R/R0| spectra (sub-/ultraharmonics; f_d = 100 kHz)
-  _v0076, _v0076_overlay (+ _eta035)            video frames against the simulation, one to one
-  GIFs: _bubble3d, _bubble_pcut, _bubble_ucut, _bubble3d_cutshell, _bubble3d_side (+ _eta035)
+  _v0076, _v0076_overlay            video frames against the simulation, one to one
+  GIFs: _bubble3d, _bubble_pcut, _bubble_ucut, _bubble3d_cutshell, _bubble3d_side (eta = 0.5 only)
 Everything is bundled into <figdir>/<stem>_results.tar.gz at the end (MARMPAPER_NO_BUNDLE=1 skips it).
 
     python3 analyze_07Exp_Gallery_V0076.py --output RUN_DIR --figdir FIG_DIR

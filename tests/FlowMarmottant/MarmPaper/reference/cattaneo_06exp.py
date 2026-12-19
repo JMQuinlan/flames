@@ -188,7 +188,7 @@ def add_args(ap):
                    help="also write the gas-thermodynamics figure (<stem>_thermo)")
     g.add_argument("--no-pmap", action="store_true", help="skip the pressure map")
     g.add_argument("--no-fig1", action="store_true",
-                   help="skip the Cattaneo Fig. 1c/d frame comparison (<stem>_fig1, <stem>_fig1_overlay, + _eta035)")
+                   help="skip the Cattaneo Fig. 1c/d frame comparison (<stem>_fig1, <stem>_fig1_overlay)")
     g.add_argument("--no-ed3", action="store_true",
                    help="skip the Cattaneo Extended Data Fig. 3 overlays (<stem>_ed3<panel>_overlay, cattaneo_06_ed3.py)")
     g.add_argument("--ed3", default=None, metavar="P,P",
@@ -231,31 +231,46 @@ def radii(a, C, plotdir, figdir):
     return dict(t=t, R_vol=Rv, R_eta=Rx, geom=geom)
 
 
+def _stage(name, fn, *args, **kw):
+    """Run one post-processing figure set; a failure prints its traceback and the other sets still run."""
+    try:
+        fn(*args, **kw)
+    except Exception:                                                  # noqa: BLE001 -- report, keep going
+        import traceback
+        print("  [%s] FAILED, the other figures continue:" % name)
+        traceback.print_exc()
+
+
 def post(a, C, plotdir, figdir, sim, case_tag="hi"):
     geom = sim["geom"] if sim else (a.geom or cc.geometry(plotdir))
     import cattaneo_06_fig1
     cattaneo_06_fig1.F1["register"] = getattr(a, "fig_register", "wall")
+    print("\n  comparison figures (%s geometry): spectrum, fig1, v0076, ed3, pmap" % geom)
     if not getattr(a, "no_spectrum", False):
         import cattaneo_06_spectrum
-        cattaneo_06_spectrum.spectrum_figures(a, C, plotdir, figdir, case_tag)
+        _stage("spectrum", cattaneo_06_spectrum.spectrum_figures, a, C, plotdir, figdir, case_tag)
     if not a.no_fig1:
         if geom == "full":
-            import cattaneo_06_fig1
-            cattaneo_06_fig1.fig1_figures(a, C, plotdir, figdir, case_tag)
+            _stage("fig1", cattaneo_06_fig1.fig1_figures, a, C, plotdir, figdir, case_tag)
         else:
             print("  [fig1] %s geometry: the Fig. 1 comparison needs the full bubble, skipped" % geom)
     if not getattr(a, "no_v0076", True) and case_tag == "hi":
         if geom == "full":
             import cattaneo_06_v0076
-            cattaneo_06_v0076.v0076_figures(a, C, plotdir, figdir)
+            _stage("v0076", cattaneo_06_v0076.v0076_figures, a, C, plotdir, figdir)
         else:
             print("  [v0076] %s geometry: the V0076 video comparison needs the full bubble, skipped" % geom)
     if not getattr(a, "no_ed3", True):
         if geom == "full":
             import cattaneo_06_ed3
-            cattaneo_06_ed3.ed3_figures(a, C, plotdir, figdir, names=a.ed3.split(",") if a.ed3 else None)
+            _stage("ed3", cattaneo_06_ed3.ed3_figures, a, C, plotdir, figdir,
+                   names=a.ed3.split(",") if a.ed3 else None)
         else:
             print("  [ed3] %s geometry: the Extended Data Fig. 3 comparison needs the full bubble, skipped" % geom)
+    _stage("pmap", _post_pmap, a, C, plotdir, figdir, geom)
+
+
+def _post_pmap(a, C, plotdir, figdir, geom):
     if a.no_pmap:
         return
     if geom != "full":
