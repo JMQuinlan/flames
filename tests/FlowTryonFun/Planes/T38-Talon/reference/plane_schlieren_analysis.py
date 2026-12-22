@@ -56,7 +56,8 @@
 #  Usage (from this reference folder):
 #      python3 plane_schlieren_analysis.py
 #      OUT_DIR=/mmfs1/.../output_Ma1.1_Wide python3 plane_schlieren_analysis.py
-#      BOS_ONLY=1 python3 plane_schlieren_analysis.py     # just the comparison figure
+#      python3 plane_schlieren_analysis.py --comparison   # just the comparison figure (no slices)
+#      BOS_ONLY=1 python3 plane_schlieren_analysis.py     # same, via the environment
 #      BOS_EXP_SIDE=left  ...                              # experiment on the left half
 # ============================================================================
 
@@ -150,7 +151,7 @@ LOG_DECADES_FLOOR    = 1.0e-4
 BOS_PHOTO      = os.path.join(_HERE, "T38C_BOS_NASA.jpg")
 BOS_EXP_SIDE   = os.environ.get("BOS_EXP_SIDE", "right")   # experiment half of the split image; the model takes the other
 BOS_AHEAD, BOS_BEHIND, BOS_HALF_WIDTH = 8.0, 26.0, 20.0    # split-image window in the aircraft frame [m]
-BOS_ONLY       = int(os.environ.get("BOS_ONLY", 0))
+BOS_ONLY       = int(os.environ.get("BOS_ONLY", 0)) or int("--comparison" in sys.argv[1:])   # --comparison = BOS_ONLY=1
 BOS_LEVEL      = (int(os.environ["BOS_LEVEL"]) if "BOS_LEVEL" in os.environ else None)   # AMR level of the projection
 BOS_DX         = 0.25      # None level -> the coarsest level with dx <= BOS_DX [m] (0.25 m = shock level of the new deck)
 # Aircraft in the photo (full-resolution pixel coords): nose and tail of the model's centreline
