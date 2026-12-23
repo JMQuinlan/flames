@@ -7,6 +7,10 @@
 #include "Solver/EOS/EOS.H"
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
+#include <algorithm>
+#include <vector>
+#include <map>
+#include <array>
 
 //EOS
 #include "Solver/EOS/EOS.H"
@@ -67,6 +71,38 @@ public:
         // Outflow parameters
         Set::Scalar sigma = 0.25; ///< Outflow pressure relaxation coefficient (Motheau Eq. 38)
 
+        // Time-dependent pressure drive (acoustic forcing through the
+        // incoming characteristic -- the well-posed replacement for the
+        // primitive-Dirichlet drive, which rectified band acoustics into
+        // mass injection at any inflow-capable zero-gradient face):
+        //   p_target_eff(t) = target_p + SUM_k A_k sin(w_k t + phi_k)
+        // Outgoing waves still leave through the LODI outflow treatment, so
+        // the face drives WITHOUT acting as a resonator wall.
+        //
+        // The drive is a FOURIER SERIES, not a single tone: drive_amp,
+        // drive_omega and drive_phase are arrays read with queryarr, so
+        //     nscbc.xlo.drive_amp   = 1.0 0.3333 0.2
+        //     nscbc.xlo.drive_omega = 25.0 75.0 125.0
+        // injects a three-term partial sum.  A single scalar still works and
+        // is simply a one-term series, so every existing input is unchanged.
+        // Arrays shorter than drive_amp are zero-padded (phase) or an error
+        // (omega), and n_drive records how many terms were actually given.
+        static constexpr int NDRIVE = 8; ///< Max Fourier terms per face
+        Set::Scalar drive_amp[NDRIVE]   = {0.0};  ///< Term amplitudes [Pa]
+        Set::Scalar drive_omega[NDRIVE] = {0.0};  ///< Term frequencies [rad/s]
+        Set::Scalar drive_phase[NDRIVE] = {0.0};  ///< Term phases [rad]
+        int         n_drive             = 0;      ///< Terms in use (0 = static)
+        // Outflow faces relax the INCOMING characteristic invariant, not the pressure:
+        //   L_in = K (w_in - w_drive),   w_in = p - rho a (u . n_out),
+        //   w_drive = p_d(t) - rho a (u_d . n_out) = p_d(t) + drive_h dp_d/dt / a,
+        // where u_d = -(x - x_c) dp_d/dt / (D rho a^2) is the long-wave drive velocity
+        // (uniform drive pressure in a box << wavelength; exact by continuity, D = AMREX_SPACEDIM)
+        // and drive_h = (x_face - x_c) . n_out / D.  An outgoing wave leaves w_in unchanged, so
+        // the face does not reflect it (relaxing p instead pins p and reflects with R ~ -1),
+        // while the drive is imposed through the incoming wave at any K.
+        Set::Scalar dtarget_p_dt = 0.0;   ///< dp_d/dt at the current time (set by apply_drive)
+        Set::Scalar drive_h = 0.0;        ///< (x_face - x_c).n_out / D (set in FillBoundary)
+
         // Reference length scale
         Set::Scalar L_ref = 1.0; ///< Reference length [m] (domain size)
     };
@@ -79,8 +115,90 @@ private:
 
     // Small number for regularization
     Set::Scalar small = 1.0e-10;
+    Set::Scalar drive_center[3] = {0.0, 0.0, 0.0};   ///< x_c of the drive field (nscbc.drive_center; bubble centre)
+
+    // nscbc.spherical = 1 (2026-11-13): spherical (monopole) radiation condition for the SCATTERED field
+    // p_s = p - p_d, Bayliss-Turkel first order  dp_s/dt + c dp_s/dr + (c/r) p_s = 0.  For an outgoing
+    // spherical wave p_s = f(t - r/c)/r the incoming invariant obeys exactly
+    //     d/dt (p_s - rho c u_s) = -(c/r) p_s ,
+    // so the face target becomes w_drive + W with dW/dt = -(c/r)(p - p_d) (r = |x_face - x_c|).
+    // spherical = 0 is the plane-wave condition W = 0, which at kr << 1 (box << wavelength) loads the
+    // bubble's incompressible near field with rho c and drains its energy.  W is stored per boundary cell
+    // and integrated (trapezoid) each time the fill time advances.
+    int spherical = 0;
+    struct ScatState { Set::Scalar t = -1.0, ps = 0.0, W = 0.0; };
+    std::map<std::array<long, 5>, ScatState> scat_mem;
+    Set::Scalar ScatterW(int face, long lkey, int ib, int jb, int kb, Set::Scalar time, Set::Scalar ps, Set::Scalar c, Set::Scalar r)
+    {
+        ScatState &st = scat_mem[{(long)face, lkey, (long)ib, (long)jb, (long)kb}];
+        if (st.t < 0.0) { st.t = time; st.ps = ps; return st.W; }
+        if (time > st.t)
+        {
+            st.W -= (time - st.t) * (c / r) * 0.5 * (ps + st.ps);
+            st.t = time; st.ps = ps;
+        }
+        return st.W;
+    }
+
+    // Optional pulse envelope on the pressure drive (nscbc.drive_envelope, see Parse):
+    // table (t, up, lo); the summed drive d(t) is multiplied by up(t - t0) where d >= 0
+    // and by lo(t - t0) where d < 0, linear interpolation, 0 outside the table.
+    std::vector<Set::Scalar> env_t, env_up, env_lo;
+    Set::Scalar env_t0 = 0.0;
+    Set::Scalar DriveEnvelope(Set::Scalar time, Set::Scalar d) const
+    {
+        if (env_t.empty()) return 1.0;
+        const Set::Scalar t = time - env_t0;
+        if (t < env_t.front() || t > env_t.back()) return 0.0;
+        const auto it = std::upper_bound(env_t.begin(), env_t.end(), t);
+        const std::size_t i1 = std::min<std::size_t>(it - env_t.begin(), env_t.size() - 1);
+        const std::size_t i0 = (i1 == 0) ? 0 : i1 - 1;
+        const std::vector<Set::Scalar> &e = (d >= 0.0) ? env_up : env_lo;
+        const Set::Scalar dt = env_t[i1] - env_t[i0];
+        const Set::Scalar w = (dt > 0.0) ? (t - env_t[i0]) / dt : 0.0;
+        return e[i0] + w * (e[i1] - e[i0]);
+    }
 
 public:
+    /// Whether a face runs the NSCBC machinery (type != None).  A face left
+    /// as None (e.g. a REFLECT symmetry plane) is owned by the registered
+    /// field BCs; the integrator must not overwrite its ghosts with the
+    /// post-NSCBC equilibrium partition.
+    bool FaceActive(int dim, int side) const
+    {
+        const BoundaryParams *p[3][2] = { { &params_xlo, &params_xhi },
+                                          { &params_ylo, &params_yhi },
+                                          { &params_zlo, &params_zhi } };
+        return p[dim][side]->type != Type::None;
+    }
+
+    /// Ghost-construction mode (nscbc.ghost_mode):
+    ///   3 (DEFAULT) = LODI with FIRST-ORDER one-sided derivatives and linear
+    ///       gradient-extrapolated ghosts.  The legacy path (mode 0: 2nd-order
+    ///       one-sided stencils + Motheau Eq. 27-30 layered ghost formulas) has
+    ///       a reflection coefficient ABOVE UNITY at grid-scale wavelengths
+    ///       (lambda ~ 5 dx): any sustained short-wavelength source -- e.g. the
+    ///       parasitic noise a diffuse interface band radiates -- is amplified
+    ///       ~35%/bounce into a deterministic exponential blowup (FlowMarmottant
+    ///       sweep, dead at t=9.2747e-5 across machines).  Mode 3 measured:
+    ///       smooth-pulse |R| = 0.012 (unchanged) and the short-wavelength
+    ///       amplification GONE (boundary dp 8.5 Pa vs 664 legacy at t=8e-5 on
+    ///       the stripped repro; below even the zero-gradient floor of 112
+    ///       because outgoing band noise now actually leaves).
+    ///   2 = linear ghosts, 2nd-order derivatives (diagnostic; still amplifies)
+    ///   1 = plain zero-gradient conservative ghosts, LODI bypassed (diagnostic)
+    ///   0 = legacy layered path (known bad; kept for A/B only)
+    int ghost_mode = 3;
+
+    /// [2026-12-17] nscbc.supersonic_outflow (default 0 = legacy, bit-identical): on an OUTFLOW face, where the
+    /// outward normal Mach number M_out = un_out / a >= nscbc.supersonic_mach (default 1.0), do NOT impose the
+    /// relaxed "incoming" wave: all four characteristics then leave the domain (Poinsot & Lele 1992, supersonic
+    /// outflow: every L_i from the interior).  Without it the incoming-wave relaxation is divided by (un - a) -> 0
+    /// at M_out -> 1 (xi = L / (un - a)) and its transverse part (1 - beta) T does not vanish there, so a shock
+    /// leaving the box with a supersonic post-shock flow (rocket blast wave: M ~ 1.4) blows up the face.
+    int supersonic_outflow = 0;
+    Set::Scalar supersonic_mach = 1.0;
+
     NSCBC4() = default;
 
     /// Constructor with input file parsing
@@ -125,6 +243,52 @@ public:
         const auto dx = geom.CellSizeArray();
 
         // =========================================================================
+        // DIAGNOSTIC ABLATION: nscbc.ghost_mode = 1 fills every NSCBC face/corner
+        // ghost by plain zero-gradient extrapolation of the CONSERVATIVE state
+        // from the nearest boundary cell and returns -- the entire LODI /
+        // layered-extrapolation machinery is bypassed while the rest of the
+        // NSCBC code path in Hydro2 (per-phase partition etc.) still runs.
+        // Used to bisect the FlowMarmottant bubble<->boundary runaway.
+        // =========================================================================
+        if (ghost_mode == 1)
+        {
+            const int ng = 4;
+            for (amrex::MFIter mfi(density_mf); mfi.isValid(); ++mfi)
+            {
+                const amrex::Box &vbx = mfi.validbox();
+                amrex::Box gbx = vbx; gbx.grow(ng);
+                auto rho_a = density_mf.array(mfi);
+                auto M_a   = momentum_mf.array(mfi);
+                auto E_a   = energy_mf.array(mfi);
+                auto g_a   = gamma_mf.array(mfi);
+                auto pi_a  = pi_mf.array(mfi);
+                auto p_a   = pressure_mf.array(mfi);
+                const int ilo = domain.smallEnd(0), ihi = domain.bigEnd(0);
+                const int jlo = domain.smallEnd(1), jhi = domain.bigEnd(1);
+#if AMREX_SPACEDIM == 3
+                const int klo = domain.smallEnd(2), khi = domain.bigEnd(2);
+#endif
+                amrex::ParallelFor(gbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
+                    int ic = amrex::min(amrex::max(i, ilo), ihi);
+                    int jc = amrex::min(amrex::max(j, jlo), jhi);
+                    int kc = k;
+#if AMREX_SPACEDIM == 3
+                    kc = amrex::min(amrex::max(k, klo), khi);
+#endif
+                    if (ic == i && jc == j && kc == k) return;   // interior
+                    rho_a(i, j, k) = rho_a(ic, jc, kc);
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d)
+                        M_a(i, j, k, d) = M_a(ic, jc, kc, d);
+                    E_a(i, j, k)  = E_a(ic, jc, kc);
+                    g_a(i, j, k)  = g_a(ic, jc, kc);
+                    pi_a(i, j, k) = pi_a(ic, jc, kc);
+                    p_a(i, j, k)  = p_a(ic, jc, kc);
+                });
+            }
+            return;
+        }
+
+        // =========================================================================
         // CAPTURE EOS PARAMETERS FOR GPU
         // =========================================================================
         // (gamma/p0 captures removed - all EOS calls go through Solver::EOS::EOS::*)
@@ -132,16 +296,67 @@ public:
         Set::Scalar cv1_ = eos1.Cv();
         Set::Scalar pref_local = pref;
         Set::Scalar small_local = small;
+        const int ss_on = supersonic_outflow;
+        const Set::Scalar ss_mach = supersonic_mach;
 
         // Capture boundary parameters for GPU
         BoundaryParams params_xlo_local = params_xlo;
         BoundaryParams params_xhi_local = params_xhi;
         BoundaryParams params_ylo_local = params_ylo;
         BoundaryParams params_yhi_local = params_yhi;
+        // Apply the time-dependent pressure drive to the per-call effective
+        // targets (everything downstream -- faces, edges, corners -- reads
+        // these locals, so one application covers all use sites).
+        auto apply_drive = [time, this](BoundaryParams &prm) {
+            if (prm.n_drive <= 0) return;
+            auto drive = [&prm, this](Set::Scalar t) {
+                Set::Scalar d = 0.0;
+                for (int k = 0; k < prm.n_drive; ++k)
+                    d += prm.drive_amp[k] * std::sin(prm.drive_omega[k] * t + prm.drive_phase[k]);
+                return d * DriveEnvelope(t, d);
+            };
+            // Central difference of the prescribed drive (O(h^2); h = 1e-4 of the shortest period).
+            Set::Scalar wmax = 0.0;
+            for (int k = 0; k < prm.n_drive; ++k) wmax = std::max(wmax, std::abs(prm.drive_omega[k]));
+            const Set::Scalar h = (wmax > 0.0) ? 1.0e-4 * 2.0 * M_PI / wmax : 0.0;
+            prm.dtarget_p_dt = (h > 0.0) ? (drive(time + h) - drive(time - h)) / (2.0 * h) : 0.0;
+            prm.target_p += drive(time);
+        };
+        apply_drive(params_xlo_local);
+        apply_drive(params_xhi_local);
+        apply_drive(params_ylo_local);
+        apply_drive(params_yhi_local);
 #if AMREX_SPACEDIM == 3
         BoundaryParams params_zlo_local = params_zlo;
         BoundaryParams params_zhi_local = params_zhi;
+        apply_drive(params_zlo_local);
+        apply_drive(params_zhi_local);
 #endif
+        {
+            const Set::Scalar Dd = (Set::Scalar)AMREX_SPACEDIM;
+            params_xlo_local.drive_h = (drive_center[0] - geom.ProbLo(0)) / Dd;
+            params_xhi_local.drive_h = (geom.ProbHi(0) - drive_center[0]) / Dd;
+            params_ylo_local.drive_h = (drive_center[1] - geom.ProbLo(1)) / Dd;
+            params_yhi_local.drive_h = (geom.ProbHi(1) - drive_center[1]) / Dd;
+#if AMREX_SPACEDIM == 3
+            params_zlo_local.drive_h = (drive_center[2] - geom.ProbLo(2)) / Dd;
+            params_zhi_local.drive_h = (geom.ProbHi(2) - drive_center[2]) / Dd;
+#endif
+        }
+        const auto sc_plo = geom.ProbLoArray();
+        const auto sc_dx = geom.CellSizeArray();
+        const long sc_lkey = (long)geom.Domain().length(0);
+        const bool sc_on = (spherical != 0);
+        auto sc_r = [=](int ib, int jb, int kb) {
+            Set::Scalar x = sc_plo[0] + (ib + 0.5) * sc_dx[0] - drive_center[0];
+            Set::Scalar y = sc_plo[1] + (jb + 0.5) * sc_dx[1] - drive_center[1];
+            Set::Scalar r2 = x * x + y * y;
+#if AMREX_SPACEDIM == 3
+            Set::Scalar z = sc_plo[2] + (kb + 0.5) * sc_dx[2] - drive_center[2];
+            r2 += z * z;
+#endif
+            return std::sqrt(r2);
+        };
         // =========================================================================
         // LAMBDA 1: COMPUTE PRIMITIVES FROM CONSERVED VARIABLES
         // =========================================================================
@@ -386,6 +601,10 @@ public:
                     // Capture parameters for GPU
                     Set::Scalar px_t = params_x.target_p;
                     Set::Scalar py_t = params_y.target_p;
+                    Set::Scalar ux_t = params_x.target_u;   // target normal velocity of the x face (as its inflow branch)
+                    Set::Scalar uy_t = params_y.target_v;   // ... of the y face
+                    Set::Scalar fx_t = params_x.drive_h * params_x.dtarget_p_dt;   // drive invariant shift (see BoundaryParams)
+                    Set::Scalar fy_t = params_y.drive_h * params_y.dtarget_p_dt;
                     Set::Scalar sigma_x = params_x.sigma;
                     Set::Scalar sigma_y = params_y.sigma;
                     Set::Scalar beta_x = params_x.beta;
@@ -457,6 +676,12 @@ public:
                         Set::Scalar dvx_dx = fdx * (3.0 * vx_c - 4.0 * vx_xm1 + vx_xm2) / (2.0 * dx[0]);
                         Set::Scalar dvy_dx = fdx * (3.0 * vy_c - 4.0 * vy_xm1 + vy_xm2) / (2.0 * dx[0]);
                         Set::Scalar dp_dx = fdx * (3.0 * p_c - 4.0 * p_xm1 + p_xm2) / (2.0 * dx[0]);
+                        if (ghost_mode == 3) {
+                            drho_dx = fdx * (rho_c - rho_xm1) / dx[0];
+                            dvx_dx  = fdx * (vx_c  - vx_xm1)  / dx[0];
+                            dvy_dx  = fdx * (vy_c  - vy_xm1)  / dx[0];
+                            dp_dx   = fdx * (p_c   - p_xm1)   / dx[0];
+                        }
 
                         // =============================================================
                         // STEP 3: Y-direction one-sided derivatives at corner
@@ -482,6 +707,12 @@ public:
                         Set::Scalar dvy_dy = fdy * (3.0 * vy_c - 4.0 * vy_ym1 + vy_ym2) / (2.0 * dx[1]);
                         Set::Scalar dvx_dy = fdy * (3.0 * vx_c - 4.0 * vx_ym1 + vx_ym2) / (2.0 * dx[1]);
                         Set::Scalar dp_dy = fdy * (3.0 * p_c - 4.0 * p_ym1 + p_ym2) / (2.0 * dx[1]);
+                        if (ghost_mode == 3) {
+                            drho_dy = fdy * (rho_c - rho_ym1) / dx[1];
+                            dvx_dy  = fdy * (vx_c  - vx_ym1)  / dx[1];
+                            dvy_dy  = fdy * (vy_c  - vy_ym1)  / dx[1];
+                            dp_dy   = fdy * (p_c   - p_ym1)   / dx[1];
+                        }
 
                         // =============================================================
                         // STEP 4: LODI waves in X-direction (Motheau Eq. 23)
@@ -519,27 +750,36 @@ public:
                         Set::Scalar Kx = sigma_x * (1.0 - Mx_c * Mx_c) * a_c / Lx_ref;
                         Set::Scalar Ky = sigma_y * (1.0 - My_c * My_c) * a_c / Ly_ref;
 
+                        // incoming invariants w = p - rho a u.n_out and their drive values (see BoundaryParams)
+                        Set::Scalar wx_c = p_c - rho_c * a_c * ((cx == 1) ? vx_c : -vx_c);
+                        Set::Scalar wy_c = p_c - rho_c * a_c * ((cy == 1) ? vy_c : -vy_c);
+                        // target invariants: the target state (p_t, u_n,t) carries w_t = p_t - rho a u_n,t.n_out, so a
+                        // uniform stream at the target is a fixed point (2026-11-23 merge fix; u_n,t = 0 unchanged)
+                        Set::Scalar wx_t = px_t - rho_c * a_c * ((cx == 1) ? ux_t : -ux_t) + fx_t / (a_c + small_local);
+                        Set::Scalar wy_t = py_t - rho_c * a_c * ((cy == 1) ? uy_t : -uy_t) + fy_t / (a_c + small_local);
+
                         // Coupling coefficient (Motheau Eq. 56)
                         Set::Scalar ab = (1.0 - 0.5 * (beta_x + beta_y)) / 2.0;
 
                         if (ftx == Type::Outflow && fty == Type::Outflow)
                         {
                             // Motheau Eq. 56: Coupled outflow/outflow corner
-                            Set::Scalar bx = Kx * (p_c - px_t);
-                            Set::Scalar by = Ky * (p_c - py_t);
+                            Set::Scalar bx = Kx * (wx_c - wx_t);
+                            Set::Scalar by = Ky * (wy_c - wy_t);
                             Set::Scalar det_inv = 1.0 / (1.0 - ab * ab + 1.0e-20);
                             Lx_in = det_inv * (bx - ab * by);
                             Ly_in = det_inv * (by - ab * bx);
+                            // feed-forward split between the two directions: -(Lx_in + Ly_in)/2 gains dp_t/dt
                         }
                         else if (ftx == Type::Outflow && fty == Type::Inflow)
                         {
                             Ly_in = 0.0;
-                            Lx_in = Kx * (p_c - px_t);
+                            Lx_in = Kx * (wx_c - wx_t);
                         }
                         else if (ftx == Type::Inflow && fty == Type::Outflow)
                         {
                             Lx_in = 0.0;
-                            Ly_in = Ky * (p_c - py_t);
+                            Ly_in = Ky * (wy_c - wy_t);
                         }
                         else if (ftx == Type::Inflow && fty == Type::Inflow)
                         {
@@ -547,15 +787,28 @@ public:
                             Ly_in = 0.0;
                         }
 
+                        // [2026-12-17] nscbc.supersonic_outflow: a direction whose outward normal Mach >= supersonic_mach
+                        // keeps its interior L (nothing incoming); the other direction, if outflow, is relaxed on its own.
+                        const bool ssx = ss_on && ftx == Type::Outflow && ((cx == 1) ? vx_c : -vx_c) >= ss_mach * a_c;
+                        const bool ssy = ss_on && fty == Type::Outflow && ((cy == 1) ? vy_c : -vy_c) >= ss_mach * a_c;
+                        if (ssx && !ssy && fty == Type::Outflow) Ly_in = Ky * (wy_c - wy_t);
+                        if (ssy && !ssx && ftx == Type::Outflow) Lx_in = Kx * (wx_c - wx_t);
+
                         // Update wave amplitudes with coupled values
-                        if (cx == 1)
-                            L1_x = Lx_in;
-                        else
-                            L4_x = Lx_in;
-                        if (cy == 1)
-                            L1_y = Ly_in;
-                        else
-                            L4_y = Ly_in;
+                        if (!ssx)
+                        {
+                            if (cx == 1)
+                                L1_x = Lx_in;
+                            else
+                                L4_x = Lx_in;
+                        }
+                        if (!ssy)
+                        {
+                            if (cy == 1)
+                                L1_y = Ly_in;
+                            else
+                                L4_y = Ly_in;
+                        }
 
                         // =============================================================
                         // STEP 7: Reconstruct gradients from modified L vectors
@@ -592,178 +845,91 @@ public:
                         Set::Scalar dvx_dy_new  = xi3_y;
 
                         // =============================================================
-                        // STEP 8: Fill ghost cells using layer-appropriate formula
-                        // (Motheau Eqs. 27-30 for layers 1-4)
+                        // STEP 8: Fill ghost cells -- register-sequenced per-direction
+                        // layers (Motheau Eqs. 27-30), composed diagonally.
+                        //
+                        // REWRITE (2026-09-04).  The original block read layer 1-3
+                        // ghost values back out of rho_arr/M_arr/E_arr *inside this
+                        // same ParallelFor*: whether a read saw this fill's value or
+                        // the PREVIOUS fill's depended on traversal order (lo corners
+                        // iterate outer-layer-first, so their outer layers consumed
+                        // one-fill-stale data), and the layered formulas reused the
+                        // X-side interior state (rho_xm1 & co.) in the Y-direction
+                        // expressions.  Together these parked a persistent O(1)
+                        // defect on the corner quadrants that seeded a DETERMINISTIC
+                        // exponential boundary mode (FlowMarmottant sweep: e-fold
+                        // ~1e-5 s, smallest radius dead at t = 9.2747e-5 across
+                        // machines; Neumann far-field control was clean).  The FACE
+                        // fills never had either defect: they sequence all four
+                        // layers in registers with direction-matched interior values.
+                        // This block now does exactly what the faces do, once per
+                        // direction, and composes the (ox,oy) diagonal ghost as
+                        //     Q(ox,oy) = Qx[ox] + Qy[oy] - Q_c
+                        // (exact for separable linear fields; matches the face values
+                        // continuously along either face row).  The corner box spans
+                        // only the diagonal quadrant (ox,oy >= 1); the face loops
+                        // cover the full transverse range including corner rows.
                         // =============================================================
-                        Set::Scalar rho_g, vx_g, vy_g, p_g;
-
-                        // Determine which layer (1, 2, 3, or 4) based on distance from corner
-                        int layer = std::max(ox, oy);
-
-                        if (layer == 1)
+                        Set::Scalar rho_gx[4], vx_gx[4], vy_gx[4], p_gx[4];
+                        Set::Scalar rho_gy[4], vx_gy[4], vy_gy[4], p_gy[4];
                         {
-                            // ==========================================================
-                            // LAYER 1: Motheau Eq. 27/31 - Linear extrapolation
-                            // Q_{-1} = Q_{+1} - 2*dx*dQ/dx
-                            // ==========================================================
-                            Set::Scalar dx_off = (Set::Scalar)(i - ic) * dx[0];
-                            Set::Scalar dy_off = (Set::Scalar)(j - jc) * dx[1];
+                            const Set::Scalar Dx = dx[0];
+                            rho_gx[0] = rho_xm1 - 2.0 * Dx * drho_dx_new;
+                            vx_gx[0]  = vx_xm1  - 2.0 * Dx * dvx_dx_new;
+                            vy_gx[0]  = vy_xm1  - 2.0 * Dx * dvy_dx_new;
+                            p_gx[0]   = p_xm1   - 2.0 * Dx * dp_dx_new;
+                            rho_gx[1] = -2.0 * rho_xm1 - 3.0 * rho_c + 6.0 * rho_gx[0] + 6.0 * Dx * drho_dx_new;
+                            vx_gx[1]  = -2.0 * vx_xm1  - 3.0 * vx_c  + 6.0 * vx_gx[0]  + 6.0 * Dx * dvx_dx_new;
+                            vy_gx[1]  = -2.0 * vy_xm1  - 3.0 * vy_c  + 6.0 * vy_gx[0]  + 6.0 * Dx * dvy_dx_new;
+                            p_gx[1]   = -2.0 * p_xm1   - 3.0 * p_c   + 6.0 * p_gx[0]   + 6.0 * Dx * dp_dx_new;
+                            rho_gx[2] = 3.0 * rho_xm1 + 10.0 * rho_c - 18.0 * rho_gx[0] + 6.0 * rho_gx[1] - 12.0 * Dx * drho_dx_new;
+                            vx_gx[2]  = 3.0 * vx_xm1  + 10.0 * vx_c  - 18.0 * vx_gx[0]  + 6.0 * vx_gx[1]  - 12.0 * Dx * dvx_dx_new;
+                            vy_gx[2]  = 3.0 * vy_xm1  + 10.0 * vy_c  - 18.0 * vy_gx[0]  + 6.0 * vy_gx[1]  - 12.0 * Dx * dvy_dx_new;
+                            p_gx[2]   = 3.0 * p_xm1   + 10.0 * p_c   - 18.0 * p_gx[0]   + 6.0 * p_gx[1]   - 12.0 * Dx * dp_dx_new;
+                            rho_gx[3] = -2.0 * rho_xm1 - 13.0 * rho_c + 24.0 * rho_gx[0] - 12.0 * rho_gx[1] + 4.0 * rho_gx[2] + 12.0 * Dx * drho_dx_new;
+                            vx_gx[3]  = -2.0 * vx_xm1  - 13.0 * vx_c  + 24.0 * vx_gx[0]  - 12.0 * vx_gx[1]  + 4.0 * vx_gx[2]  + 12.0 * Dx * dvx_dx_new;
+                            vy_gx[3]  = -2.0 * vy_xm1  - 13.0 * vy_c  + 24.0 * vy_gx[0]  - 12.0 * vy_gx[1]  + 4.0 * vy_gx[2]  + 12.0 * Dx * dvy_dx_new;
+                            p_gx[3]   = -2.0 * p_xm1   - 13.0 * p_c   + 24.0 * p_gx[0]   - 12.0 * p_gx[1]   + 4.0 * p_gx[2]   + 12.0 * Dx * dp_dx_new;
 
-                            rho_g = rho_c + dx_off * drho_dx_new + dy_off * drho_dy_new;
-                            vx_g = vx_c + dx_off * dvx_dx_new + dy_off * dvx_dy_new;
-                            vy_g = vy_c + dx_off * dvy_dx_new + dy_off * dvy_dy_new;
-                            p_g = p_c + dx_off * dp_dx_new + dy_off * dp_dy_new;
+                            const Set::Scalar Dy = dx[1];
+                            rho_gy[0] = rho_ym1 - 2.0 * Dy * drho_dy_new;
+                            vx_gy[0]  = vx_ym1  - 2.0 * Dy * dvx_dy_new;
+                            vy_gy[0]  = vy_ym1  - 2.0 * Dy * dvy_dy_new;
+                            p_gy[0]   = p_ym1   - 2.0 * Dy * dp_dy_new;
+                            rho_gy[1] = -2.0 * rho_ym1 - 3.0 * rho_c + 6.0 * rho_gy[0] + 6.0 * Dy * drho_dy_new;
+                            vx_gy[1]  = -2.0 * vx_ym1  - 3.0 * vx_c  + 6.0 * vx_gy[0]  + 6.0 * Dy * dvx_dy_new;
+                            vy_gy[1]  = -2.0 * vy_ym1  - 3.0 * vy_c  + 6.0 * vy_gy[0]  + 6.0 * Dy * dvy_dy_new;
+                            p_gy[1]   = -2.0 * p_ym1   - 3.0 * p_c   + 6.0 * p_gy[0]   + 6.0 * Dy * dp_dy_new;
+                            rho_gy[2] = 3.0 * rho_ym1 + 10.0 * rho_c - 18.0 * rho_gy[0] + 6.0 * rho_gy[1] - 12.0 * Dy * drho_dy_new;
+                            vx_gy[2]  = 3.0 * vx_ym1  + 10.0 * vx_c  - 18.0 * vx_gy[0]  + 6.0 * vx_gy[1]  - 12.0 * Dy * dvx_dy_new;
+                            vy_gy[2]  = 3.0 * vy_ym1  + 10.0 * vy_c  - 18.0 * vy_gy[0]  + 6.0 * vy_gy[1]  - 12.0 * Dy * dvy_dy_new;
+                            p_gy[2]   = 3.0 * p_ym1   + 10.0 * p_c   - 18.0 * p_gy[0]   + 6.0 * p_gy[1]   - 12.0 * Dy * dp_dy_new;
+                            rho_gy[3] = -2.0 * rho_ym1 - 13.0 * rho_c + 24.0 * rho_gy[0] - 12.0 * rho_gy[1] + 4.0 * rho_gy[2] + 12.0 * Dy * drho_dy_new;
+                            vx_gy[3]  = -2.0 * vx_ym1  - 13.0 * vx_c  + 24.0 * vx_gy[0]  - 12.0 * vx_gy[1]  + 4.0 * vx_gy[2]  + 12.0 * Dy * dvx_dy_new;
+                            vy_gy[3]  = -2.0 * vy_ym1  - 13.0 * vy_c  + 24.0 * vy_gy[0]  - 12.0 * vy_gy[1]  + 4.0 * vy_gy[2]  + 12.0 * Dy * dvy_dy_new;
+                            p_gy[3]   = -2.0 * p_ym1   - 13.0 * p_c   + 24.0 * p_gy[0]   - 12.0 * p_gy[1]   + 4.0 * p_gy[2]   + 12.0 * Dy * dp_dy_new;
                         }
-                        else if (layer == 2)
-                        {
-                            // ==========================================================
-                            // LAYER 2: Motheau Eq. 28/32 - Quadratic extrapolation
-                            // Q_{-2} = -2*Q_{+1} - 3*Q_0 + 6*Q_{-1} + 6*dx*dQ/dx
-                            // ==========================================================
-                            // Get layer 1 ghost cell values
-                            int i1 = ic + sx_local * ((ox > 0) ? 1 : 0);
-                            int j1 = jc + sy_local * ((oy > 0) ? 1 : 0);
 
-                            Set::Scalar rho_1 = rho_arr(i1, j1, k);
-                            Set::Scalar vx_1 = M_arr(i1, j1, k, 0) / (rho_1 + small_local);
-                            Set::Scalar vy_1 = M_arr(i1, j1, k, 1) / (rho_1 + small_local);
-
-                            // Compute pressure at layer 1
-                            Set::Scalar eta_1 = eta_arr(i1, j1, k);
-                            Set::Scalar KE_1 = 0.5 * rho_1 * (vx_1 * vx_1 + vy_1 * vy_1);
-                            Set::Scalar UE_1 = E_arr(i1, j1, k) - KE_1;
-                            Set::Scalar p_1 = Solver::EOS::EOS::MixedPressure(rho_1, UE_1, eta_1, eos0, eos1, pref_local, small_local);
-
-                            // Motheau Eq. 28/32
-                            Set::Scalar dx_grad = (ox == 2) ? 6.0 * dx[0] * drho_dx_new : 0.0;
-                            Set::Scalar dy_grad = (oy == 2) ? 6.0 * dx[1] * drho_dy_new : 0.0;
-                            rho_g = -2.0 * rho_xm1 - 3.0 * rho_c + 6.0 * rho_1 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 2) ? 6.0 * dx[0] * dvx_dx_new : 0.0;
-                            dy_grad = (oy == 2) ? 6.0 * dx[1] * dvx_dy_new : 0.0;
-                            vx_g = -2.0 * vx_xm1 - 3.0 * vx_c + 6.0 * vx_1 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 2) ? 6.0 * dx[0] * dvy_dx_new : 0.0;
-                            dy_grad = (oy == 2) ? 6.0 * dx[1] * dvy_dy_new : 0.0;
-                            vy_g = -2.0 * vy_xm1 - 3.0 * vy_c + 6.0 * vy_1 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 2) ? 6.0 * dx[0] * dp_dx_new : 0.0;
-                            dy_grad = (oy == 2) ? 6.0 * dx[1] * dp_dy_new : 0.0;
-                            p_g = -2.0 * p_xm1 - 3.0 * p_c + 6.0 * p_1 + dx_grad + dy_grad;
-                        }
-                        else if (layer == 3)
-                        {
-                            // ==========================================================
-                            // LAYER 3: Motheau Eq. 29/33 - Cubic extrapolation
-                            // Q_{-3} = 3*Q_{+1} + 10*Q_0 - 18*Q_{-1} + 6*Q_{-2} - 12*dx*dQ/dx
-                            // ==========================================================
-                            // Get layer 1 and 2 ghost cell values
-                            int i1 = ic + sx_local * 1;
-                            int j1 = jc + sy_local * ((oy >= 1) ? 1 : 0);
-                            int i2 = ic + sx_local * ((ox >= 2) ? 2 : 0);
-                            int j2 = jc + sy_local * ((oy >= 2) ? 2 : 0);
-
-                            Set::Scalar rho_1 = rho_arr(i1, j1, k);
-                            Set::Scalar vx_1 = M_arr(i1, j1, k, 0) / (rho_1 + small_local);
-                            Set::Scalar vy_1 = M_arr(i1, j1, k, 1) / (rho_1 + small_local);
-
-                            Set::Scalar rho_2 = rho_arr(i2, j2, k);
-                            Set::Scalar vx_2 = M_arr(i2, j2, k, 0) / (rho_2 + small_local);
-                            Set::Scalar vy_2 = M_arr(i2, j2, k, 1) / (rho_2 + small_local);
-
-                            // Compute pressures
-                            Set::Scalar eta_1 = eta_arr(i1, j1, k);
-                            Set::Scalar KE_1 = 0.5 * rho_1 * (vx_1 * vx_1 + vy_1 * vy_1);
-                            Set::Scalar UE_1 = E_arr(i1, j1, k) - KE_1;
-                            Set::Scalar p_1 = Solver::EOS::EOS::MixedPressure(rho_1, UE_1, eta_1, eos0, eos1, pref_local, small_local);
-
-
-                            Set::Scalar eta_2 = eta_arr(i2, j2, k);
-                            Set::Scalar KE_2 = 0.5 * rho_2 * (vx_2 * vx_2 + vy_2 * vy_2);
-                            Set::Scalar UE_2 = E_arr(i2, j2, k) - KE_2;
-                            Set::Scalar p_2 = Solver::EOS::EOS::MixedPressure(rho_2, UE_2, eta_2, eos0, eos1, pref_local, small_local);
-
-                            // Motheau Eq. 29/33
-                            Set::Scalar dx_grad = (ox == 3) ? -12.0 * dx[0] * drho_dx_new : 0.0;
-                            Set::Scalar dy_grad = (oy == 3) ? -12.0 * dx[1] * drho_dy_new : 0.0;
-                            rho_g = 3.0 * rho_xm1 + 10.0 * rho_c - 18.0 * rho_1 + 6.0 * rho_2 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 3) ? -12.0 * dx[0] * dvx_dx_new : 0.0;
-                            dy_grad = (oy == 3) ? -12.0 * dx[1] * dvx_dy_new : 0.0;
-                            vx_g = 3.0 * vx_xm1 + 10.0 * vx_c - 18.0 * vx_1 + 6.0 * vx_2 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 3) ? -12.0 * dx[0] * dvy_dx_new : 0.0;
-                            dy_grad = (oy == 3) ? -12.0 * dx[1] * dvy_dy_new : 0.0;
-                            vy_g = 3.0 * vy_xm1 + 10.0 * vy_c - 18.0 * vy_1 + 6.0 * vy_2 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 3) ? -12.0 * dx[0] * dp_dx_new : 0.0;
-                            dy_grad = (oy == 3) ? -12.0 * dx[1] * dp_dy_new : 0.0;
-                            p_g = 3.0 * p_xm1 + 10.0 * p_c - 18.0 * p_1 + 6.0 * p_2 + dx_grad + dy_grad;
-                        }
-                        else // layer == 4
-                        {
-                            // ==========================================================
-                            // LAYER 4: Motheau Eq. 30/34 - Quartic extrapolation
-                            // Q_{-4} = -2*Q_{+1} - 13*Q_0 + 24*Q_{-1} - 12*Q_{-2} + 4*Q_{-3} + 12*dx*dQ/dx
-                            // ==========================================================
-                            // Get layers 1, 2, 3 ghost cell values
-                            int i1 = ic + sx_local * 1;
-                            int j1 = jc + sy_local * ((oy >= 1) ? 1 : 0);
-                            int i2 = ic + sx_local * ((ox >= 2) ? 2 : 0);
-                            int j2 = jc + sy_local * ((oy >= 2) ? 2 : 0);
-                            int i3 = ic + sx_local * ((ox >= 3) ? 3 : 0);
-                            int j3 = jc + sy_local * ((oy >= 3) ? 3 : 0);
-
-                            Set::Scalar rho_1 = rho_arr(i1, j1, k);
-                            Set::Scalar vx_1 = M_arr(i1, j1, k, 0) / (rho_1 + small_local);
-                            Set::Scalar vy_1 = M_arr(i1, j1, k, 1) / (rho_1 + small_local);
-
-                            Set::Scalar rho_2 = rho_arr(i2, j2, k);
-                            Set::Scalar vx_2 = M_arr(i2, j2, k, 0) / (rho_2 + small_local);
-                            Set::Scalar vy_2 = M_arr(i2, j2, k, 1) / (rho_2 + small_local);
-
-                            Set::Scalar rho_3 = rho_arr(i3, j3, k);
-                            Set::Scalar vx_3 = M_arr(i3, j3, k, 0) / (rho_3 + small_local);
-                            Set::Scalar vy_3 = M_arr(i3, j3, k, 1) / (rho_3 + small_local);
-
-                            // Compute pressures (same pattern as layer 3)
-                            Set::Scalar eta_1 = eta_arr(i1, j1, k);
-                            Set::Scalar KE_1 = 0.5 * rho_1 * (vx_1 * vx_1 + vy_1 * vy_1);
-                            Set::Scalar UE_1 = E_arr(i1, j1, k) - KE_1;
-                            Set::Scalar p_1 = Solver::EOS::EOS::MixedPressure(rho_1, UE_1, eta_1, eos0, eos1, pref_local, small_local);
-
-                            Set::Scalar eta_2 = eta_arr(i2, j2, k);
-                            Set::Scalar KE_2 = 0.5 * rho_2 * (vx_2 * vx_2 + vy_2 * vy_2);
-                            Set::Scalar UE_2 = E_arr(i2, j2, k) - KE_2;
-                            Set::Scalar p_2 = Solver::EOS::EOS::MixedPressure(rho_2, UE_2, eta_2, eos0, eos1, pref_local, small_local);
-
-                            Set::Scalar eta_3 = eta_arr(i3, j3, k);
-                            Set::Scalar KE_3 = 0.5 * rho_3 * (vx_3 * vx_3 + vy_3 * vy_3);
-                            Set::Scalar UE_3 = E_arr(i3, j3, k) - KE_3;
-                            Set::Scalar p_3 = Solver::EOS::EOS::MixedPressure(rho_3, UE_3, eta_3, eos0, eos1, pref_local, small_local);
-
-                            // Motheau Eq. 30/34
-                            Set::Scalar dx_grad = (ox == 4) ? 12.0 * dx[0] * drho_dx_new : 0.0;
-                            Set::Scalar dy_grad = (oy == 4) ? 12.0 * dx[1] * drho_dy_new : 0.0;
-                            rho_g = -2.0 * rho_xm1 - 13.0 * rho_c + 24.0 * rho_1 - 12.0 * rho_2 + 4.0 * rho_3 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 4) ? 12.0 * dx[0] * dvx_dx_new : 0.0;
-                            dy_grad = (oy == 4) ? 12.0 * dx[1] * dvx_dy_new : 0.0;
-                            vx_g = -2.0 * vx_xm1 - 13.0 * vx_c + 24.0 * vx_1 - 12.0 * vx_2 + 4.0 * vx_3 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 4) ? 12.0 * dx[0] * dvy_dx_new : 0.0;
-                            dy_grad = (oy == 4) ? 12.0 * dx[1] * dvy_dy_new : 0.0;
-                            vy_g = -2.0 * vy_xm1 - 13.0 * vy_c + 24.0 * vy_1 - 12.0 * vy_2 + 4.0 * vy_3 + dx_grad + dy_grad;
-
-                            dx_grad = (ox == 4) ? 12.0 * dx[0] * dp_dx_new : 0.0;
-                            dy_grad = (oy == 4) ? 12.0 * dx[1] * dp_dy_new : 0.0;
-                            p_g = -2.0 * p_xm1 - 13.0 * p_c + 24.0 * p_1 - 12.0 * p_2 + 4.0 * p_3 + dx_grad + dy_grad;
+                        const int lx = ox - 1;   // ox,oy in [1,4] on the corner quadrant
+                        const int ly = oy - 1;
+                        Set::Scalar rho_g = rho_gx[lx] + rho_gy[ly] - rho_c;
+                        Set::Scalar vx_g  = vx_gx[lx]  + vx_gy[ly]  - vx_c;
+                        Set::Scalar vy_g  = vy_gx[lx]  + vy_gy[ly]  - vy_c;
+                        Set::Scalar p_g   = p_gx[lx]   + p_gy[ly]   - p_c;
+                        if (ghost_mode >= 2)
+                        {   // FV-consistent linear-gradient corner ghosts
+                            const Set::Scalar dxo = (Set::Scalar)(i - ic) * dx[0];
+                            const Set::Scalar dyo = (Set::Scalar)(j - jc) * dx[1];
+                            rho_g = rho_c + dxo * drho_dx_new + dyo * drho_dy_new;
+                            vx_g  = vx_c  + dxo * dvx_dx_new  + dyo * dvx_dy_new;
+                            vy_g  = vy_c  + dxo * dvy_dx_new  + dyo * dvy_dy_new;
+                            p_g   = p_c   + dxo * dp_dx_new   + dyo * dp_dy_new;
                         }
 
                         // =============================================================
                         // STEP 9: Enforce physical bounds
                         // =============================================================
-                        rho_g = amrex::min(amrex::max(rho_g, pref_local), 1.0e20);
+                        rho_g = amrex::min(amrex::max(rho_g, small_local), 1.0e20);  // was pref_local (a PRESSURE ref, 0 here) -- density floor must be small
                         p_g = amrex::min(amrex::max(p_g, 1.0), 1.0e20);
                         vx_g = amrex::min(amrex::max(vx_g, -1.0e20), 1.0e20);
                         vy_g = amrex::min(amrex::max(vy_g, -1.0e20), 1.0e20);
@@ -857,6 +1023,9 @@ public:
                             ebox.setBig(dt,   bx.bigEnd(dt));
 
                             Set::Scalar p1t = p1.target_p, p2t = p2.target_p;
+                            // target normal velocity of each face, named as in the face inflow branches (y: target_v, x/z: target_u)
+                            Set::Scalar u1t = (d1 == 1) ? p1.target_v : p1.target_u, u2t = (d2 == 1) ? p2.target_v : p2.target_u;
+                            Set::Scalar f1t = p1.drive_h * p1.dtarget_p_dt, f2t = p2.drive_h * p2.dtarget_p_dt;   // drive invariant shift
                             Set::Scalar sig1 = p1.sigma, sig2 = p2.sigma;
                             Set::Scalar bet1 = p1.beta, bet2 = p2.beta;
                             Set::Scalar Lr1 = p1.L_ref, Lr2 = p2.L_ref;
@@ -929,17 +1098,22 @@ public:
                                 Set::Scalar K1 = sig1 * (1.0 - Mn1 * Mn1) * a_c / Lr1;
                                 Set::Scalar K2 = sig2 * (1.0 - Mn2 * Mn2) * a_c / Lr2;
                                 Set::Scalar ab2 = (1.0 - 0.5 * (bet1 + bet2)) / 2.0;
+                                // incoming invariants w = p - rho a u.n_out and their drive values (see BoundaryParams)
+                                Set::Scalar w1_c = p_c - rho_c * a_c * ((cc1 == 1) ? v1_c : -v1_c);
+                                Set::Scalar w2_c = p_c - rho_c * a_c * ((cc2 == 1) ? v2_c : -v2_c);
+                                Set::Scalar w1_t = p1t - rho_c * a_c * ((cc1 == 1) ? u1t : -u1t) + f1t / (a_c + small_local);
+                                Set::Scalar w2_t = p2t - rho_c * a_c * ((cc2 == 1) ? u2t : -u2t) + f2t / (a_c + small_local);
                                 Set::Scalar Lin1 = (cc1 == 1) ? L1_1 : L4_1;
                                 Set::Scalar Lin2 = (cc2 == 1) ? L1_2 : L4_2;
                                 if (ty1 == Type::Outflow && ty2 == Type::Outflow)
                                 {
-                                    Set::Scalar bb1 = K1 * (p_c - p1t), bb2 = K2 * (p_c - p2t);
+                                    Set::Scalar bb1 = K1 * (w1_c - w1_t), bb2 = K2 * (w2_c - w2_t);
                                     Set::Scalar det = 1.0 / (1.0 - ab2 * ab2 + 1.0e-20);
                                     Lin1 = det * (bb1 - ab2 * bb2);
                                     Lin2 = det * (bb2 - ab2 * bb1);
                                 }
-                                else if (ty1 == Type::Outflow && ty2 == Type::Inflow) { Lin1 = K1 * (p_c - p1t); Lin2 = 0.0; }
-                                else if (ty1 == Type::Inflow && ty2 == Type::Outflow) { Lin1 = 0.0; Lin2 = K2 * (p_c - p2t); }
+                                else if (ty1 == Type::Outflow && ty2 == Type::Inflow) { Lin1 = K1 * (w1_c - w1_t); Lin2 = 0.0; }
+                                else if (ty1 == Type::Inflow && ty2 == Type::Outflow) { Lin1 = 0.0; Lin2 = K2 * (w2_c - w2_t); }
                                 else { Lin1 = 0.0; Lin2 = 0.0; }
                                 if (cc1 == 1) L1_1 = Lin1; else L4_1 = Lin1;
                                 if (cc2 == 1) L1_2 = Lin2; else L4_2 = Lin2;
@@ -970,7 +1144,7 @@ public:
                                 Set::Scalar v2_g  = v2_c  + off1 * dv2_d1n  + off2 * dv2_d2n;
                                 Set::Scalar p_g   = p_c   + off1 * dp_d1n   + off2 * dp_d2n;
 
-                                rho_g = amrex::min(amrex::max(rho_g, pref_local), 1.0e20);
+                                rho_g = amrex::min(amrex::max(rho_g, small_local), 1.0e20);  // was pref_local (a PRESSURE ref, 0 here) -- density floor must be small
                                 p_g   = amrex::min(amrex::max(p_g, 1.0e-6), 1.0e20);
 
                                 Set::Scalar eta_g = eta_arr(gidx[0], gidx[1], gidx[2]);
@@ -1128,6 +1302,12 @@ public:
                         Set::Scalar dun_dx = (-3.0 * un_bnd + 4.0 * un_m1 - un_m2) / (2.0 * delta);
                         Set::Scalar dut_dx = (-3.0 * ut_bnd + 4.0 * ut_m1 - ut_m2) / (2.0 * delta);
                         Set::Scalar dp_dx = (-3.0 * p_bnd + 4.0 * p_m1 - p_m2) / (2.0 * delta);
+                        if (ghost_mode == 3) {  // 1st-order one-sided derivs: monotone, damps grid-scale k where the 2nd-order stencil gives |R|>1
+                            drho_dx = (Set::Scalar)isign * (rho_bnd - rho_m1) / delta;
+                            dun_dx  = (Set::Scalar)isign * (un_bnd  - un_m1)  / delta;
+                            dut_dx  = (Set::Scalar)isign * (ut_bnd  - ut_m1)  / delta;
+                            dp_dx   = (Set::Scalar)isign * (p_bnd   - p_m1)   / delta;
+                        }
 
                         // =============================================================
                         // STEP 4: Tangential derivatives (centered, 2nd order)
@@ -1203,10 +1383,11 @@ public:
                         }
 #endif
                         Set::Scalar K = params_xlo_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_xlo_local.L_ref);
+                        const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(0, sc_lkey, i_bnd, j, k, time, p_bnd - params_xlo_local.target_p, a_bnd, sc_r(i_bnd, j, k)) : 0.0;
 
-                        if (params_xlo_local.type == Type::Outflow)
+                        if (params_xlo_local.type == Type::Outflow && !(ss_on && -un_bnd >= ss_mach * a_bnd))
                         {
-                            L4 = K * (p_bnd - params_xlo_local.target_p) - (1.0 - params_xlo_local.beta) * T4;
+                            L4 = K * ((p_bnd + rho_bnd * a_bnd * un_bnd) - (params_xlo_local.target_p + rho_bnd * a_bnd * params_xlo_local.target_u + params_xlo_local.drive_h * params_xlo_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_xlo_local.beta) * T4;
                         }
                         else if (params_xlo_local.type == Type::Inflow)
                         {
@@ -1271,6 +1452,12 @@ public:
                         Set::Scalar un_g1 = un_m1 - 2.0 * delta * dun_dx_new;
                         Set::Scalar ut_g1 = ut_m1 - 2.0 * delta * dut_dx_new;
                         Set::Scalar p_g1 = p_m1 - 2.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g1 = rho_bnd + (Set::Scalar)(-1) * delta * drho_dx_new;
+                            un_g1  = un_bnd  + (Set::Scalar)(-1) * delta * dun_dx_new;
+                            ut_g1  = ut_bnd  + (Set::Scalar)(-1) * delta * dut_dx_new;
+                            p_g1   = p_bnd   + (Set::Scalar)(-1) * delta * dp_dx_new;
+                        }
 
                         rho_g1 = amrex::max(rho_g1, small_local);
                         p_g1 = amrex::max(p_g1, 1.0e-6);
@@ -1282,6 +1469,12 @@ public:
                         Set::Scalar un_g2 = -2.0 * un_m1 - 3.0 * un_bnd + 6.0 * un_g1 + 6.0 * delta * dun_dx_new;
                         Set::Scalar ut_g2 = -2.0 * ut_m1 - 3.0 * ut_bnd + 6.0 * ut_g1 + 6.0 * delta * dut_dx_new;
                         Set::Scalar p_g2 = -2.0 * p_m1 - 3.0 * p_bnd + 6.0 * p_g1 + 6.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g2 = rho_bnd + (Set::Scalar)(-2) * delta * drho_dx_new;
+                            un_g2  = un_bnd  + (Set::Scalar)(-2) * delta * dun_dx_new;
+                            ut_g2  = ut_bnd  + (Set::Scalar)(-2) * delta * dut_dx_new;
+                            p_g2   = p_bnd   + (Set::Scalar)(-2) * delta * dp_dx_new;
+                        }
 
                         rho_g2 = amrex::max(rho_g2, small_local);
                         p_g2 = amrex::max(p_g2, 1.0e-6);
@@ -1293,6 +1486,12 @@ public:
                         Set::Scalar un_g3 = 3.0 * un_m1 + 10.0 * un_bnd - 18.0 * un_g1 + 6.0 * un_g2 - 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g3 = 3.0 * ut_m1 + 10.0 * ut_bnd - 18.0 * ut_g1 + 6.0 * ut_g2 - 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g3 = 3.0 * p_m1 + 10.0 * p_bnd - 18.0 * p_g1 + 6.0 * p_g2 - 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g3 = rho_bnd + (Set::Scalar)(-3) * delta * drho_dx_new;
+                            un_g3  = un_bnd  + (Set::Scalar)(-3) * delta * dun_dx_new;
+                            ut_g3  = ut_bnd  + (Set::Scalar)(-3) * delta * dut_dx_new;
+                            p_g3   = p_bnd   + (Set::Scalar)(-3) * delta * dp_dx_new;
+                        }
 
                         rho_g3 = amrex::max(rho_g3, small_local);
                         p_g3 = amrex::max(p_g3, 1.0e-6);
@@ -1304,6 +1503,12 @@ public:
                         Set::Scalar un_g4 = -2.0 * un_m1 - 13.0 * un_bnd + 24.0 * un_g1 - 12.0 * un_g2 + 4.0 * un_g3 + 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g4 = -2.0 * ut_m1 - 13.0 * ut_bnd + 24.0 * ut_g1 - 12.0 * ut_g2 + 4.0 * ut_g3 + 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g4 = -2.0 * p_m1 - 13.0 * p_bnd + 24.0 * p_g1 - 12.0 * p_g2 + 4.0 * p_g3 + 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g4 = rho_bnd + (Set::Scalar)(-4) * delta * drho_dx_new;
+                            un_g4  = un_bnd  + (Set::Scalar)(-4) * delta * dun_dx_new;
+                            ut_g4  = ut_bnd  + (Set::Scalar)(-4) * delta * dut_dx_new;
+                            p_g4   = p_bnd   + (Set::Scalar)(-4) * delta * dp_dx_new;
+                        }
 
                         rho_g4 = amrex::max(rho_g4, small_local);
                         p_g4 = amrex::max(p_g4, 1.0e-6);
@@ -1385,6 +1590,12 @@ public:
                         Set::Scalar dun_dx = (3.0 * un_bnd - 4.0 * un_m1 + un_m2) / (2.0 * delta);
                         Set::Scalar dut_dx = (3.0 * ut_bnd - 4.0 * ut_m1 + ut_m2) / (2.0 * delta);
                         Set::Scalar dp_dx = (3.0 * p_bnd - 4.0 * p_m1 + p_m2) / (2.0 * delta);
+                        if (ghost_mode == 3) {  // 1st-order one-sided derivs: monotone, damps grid-scale k where the 2nd-order stencil gives |R|>1
+                            drho_dx = (Set::Scalar)isign * (rho_bnd - rho_m1) / delta;
+                            dun_dx  = (Set::Scalar)isign * (un_bnd  - un_m1)  / delta;
+                            dut_dx  = (Set::Scalar)isign * (ut_bnd  - ut_m1)  / delta;
+                            dp_dx   = (Set::Scalar)isign * (p_bnd   - p_m1)   / delta;
+                        }
 
                         // =============================================================
                         // STEP 4: Tangential derivatives (centered, 2nd order)
@@ -1452,10 +1663,11 @@ public:
                         }
 #endif
                         Set::Scalar K = params_xhi_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_xhi_local.L_ref);
+                        const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(1, sc_lkey, i_bnd, j, k, time, p_bnd - params_xhi_local.target_p, a_bnd, sc_r(i_bnd, j, k)) : 0.0;
 
-                        if (params_xhi_local.type == Type::Outflow)
+                        if (params_xhi_local.type == Type::Outflow && !(ss_on && un_bnd >= ss_mach * a_bnd))
                         {
-                            L1 = K * (p_bnd - params_xhi_local.target_p) - (1.0 - params_xhi_local.beta) * T1;
+                            L1 = K * ((p_bnd - rho_bnd * a_bnd * un_bnd) - (params_xhi_local.target_p - rho_bnd * a_bnd * params_xhi_local.target_u + params_xhi_local.drive_h * params_xhi_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_xhi_local.beta) * T1;
                         }
                         else if (params_xhi_local.type == Type::Inflow)
                         {
@@ -1498,6 +1710,12 @@ public:
                         Set::Scalar un_g1 = un_m1 + 2.0 * delta * dun_dx_new;
                         Set::Scalar ut_g1 = ut_m1 + 2.0 * delta * dut_dx_new;
                         Set::Scalar p_g1 = p_m1 + 2.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g1 = rho_bnd + (Set::Scalar)(1) * delta * drho_dx_new;
+                            un_g1  = un_bnd  + (Set::Scalar)(1) * delta * dun_dx_new;
+                            ut_g1  = ut_bnd  + (Set::Scalar)(1) * delta * dut_dx_new;
+                            p_g1   = p_bnd   + (Set::Scalar)(1) * delta * dp_dx_new;
+                        }
 
                         rho_g1 = amrex::max(rho_g1, small_local);
                         p_g1 = amrex::max(p_g1, 1.0e-6);
@@ -1509,6 +1727,12 @@ public:
                         Set::Scalar un_g2 = -2.0 * un_m1 - 3.0 * un_bnd + 6.0 * un_g1 - 6.0 * delta * dun_dx_new;
                         Set::Scalar ut_g2 = -2.0 * ut_m1 - 3.0 * ut_bnd + 6.0 * ut_g1 - 6.0 * delta * dut_dx_new;
                         Set::Scalar p_g2 = -2.0 * p_m1 - 3.0 * p_bnd + 6.0 * p_g1 - 6.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g2 = rho_bnd + (Set::Scalar)(2) * delta * drho_dx_new;
+                            un_g2  = un_bnd  + (Set::Scalar)(2) * delta * dun_dx_new;
+                            ut_g2  = ut_bnd  + (Set::Scalar)(2) * delta * dut_dx_new;
+                            p_g2   = p_bnd   + (Set::Scalar)(2) * delta * dp_dx_new;
+                        }
 
                         rho_g2 = amrex::max(rho_g2, small_local);
                         p_g2 = amrex::max(p_g2, 1.0e-6);
@@ -1520,6 +1744,12 @@ public:
                         Set::Scalar un_g3 = 3.0 * un_m1 + 10.0 * un_bnd - 18.0 * un_g1 + 6.0 * un_g2 + 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g3 = 3.0 * ut_m1 + 10.0 * ut_bnd - 18.0 * ut_g1 + 6.0 * ut_g2 + 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g3 = 3.0 * p_m1 + 10.0 * p_bnd - 18.0 * p_g1 + 6.0 * p_g2 + 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g3 = rho_bnd + (Set::Scalar)(3) * delta * drho_dx_new;
+                            un_g3  = un_bnd  + (Set::Scalar)(3) * delta * dun_dx_new;
+                            ut_g3  = ut_bnd  + (Set::Scalar)(3) * delta * dut_dx_new;
+                            p_g3   = p_bnd   + (Set::Scalar)(3) * delta * dp_dx_new;
+                        }
 
                         rho_g3 = amrex::max(rho_g3, small_local);
                         p_g3 = amrex::max(p_g3, 1.0e-6);
@@ -1531,6 +1761,12 @@ public:
                         Set::Scalar un_g4 = -2.0 * un_m1 - 13.0 * un_bnd + 24.0 * un_g1 - 12.0 * un_g2 + 4.0 * un_g3 - 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g4 = -2.0 * ut_m1 - 13.0 * ut_bnd + 24.0 * ut_g1 - 12.0 * ut_g2 + 4.0 * ut_g3 - 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g4 = -2.0 * p_m1 - 13.0 * p_bnd + 24.0 * p_g1 - 12.0 * p_g2 + 4.0 * p_g3 - 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g4 = rho_bnd + (Set::Scalar)(4) * delta * drho_dx_new;
+                            un_g4  = un_bnd  + (Set::Scalar)(4) * delta * dun_dx_new;
+                            ut_g4  = ut_bnd  + (Set::Scalar)(4) * delta * dut_dx_new;
+                            p_g4   = p_bnd   + (Set::Scalar)(4) * delta * dp_dx_new;
+                        }
 
                         rho_g4 = amrex::max(rho_g4, small_local);
                         p_g4 = amrex::max(p_g4, 1.0e-6);
@@ -1620,6 +1856,12 @@ public:
                         Set::Scalar dun_dy = (-3.0 * un_bnd + 4.0 * un_m1 - un_m2) / (2.0 * delta);
                         Set::Scalar dut_dy = (-3.0 * ut_bnd + 4.0 * ut_m1 - ut_m2) / (2.0 * delta);
                         Set::Scalar dp_dy = (-3.0 * p_bnd + 4.0 * p_m1 - p_m2) / (2.0 * delta);
+                        if (ghost_mode == 3) {  // 1st-order one-sided derivs: monotone, damps grid-scale k where the 2nd-order stencil gives |R|>1
+                            drho_dy = (Set::Scalar)isign * (rho_bnd - rho_m1) / delta;
+                            dun_dy  = (Set::Scalar)isign * (un_bnd  - un_m1)  / delta;
+                            dut_dy  = (Set::Scalar)isign * (ut_bnd  - ut_m1)  / delta;
+                            dp_dy   = (Set::Scalar)isign * (p_bnd   - p_m1)   / delta;
+                        }
 
                         // =============================================================
                         // STEP 4: Tangential derivatives (centered, 2nd order)
@@ -1697,10 +1939,11 @@ public:
                         }
 #endif
                         Set::Scalar K = params_ylo_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_ylo_local.L_ref);
+                        const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(2, sc_lkey, i, j_bnd, k, time, p_bnd - params_ylo_local.target_p, a_bnd, sc_r(i, j_bnd, k)) : 0.0;
 
-                        if (params_ylo_local.type == Type::Outflow)
+                        if (params_ylo_local.type == Type::Outflow && !(ss_on && -un_bnd >= ss_mach * a_bnd))
                         {
-                            L4 = K * (p_bnd - params_ylo_local.target_p) - (1.0 - params_ylo_local.beta) * T4;
+                            L4 = K * ((p_bnd + rho_bnd * a_bnd * un_bnd) - (params_ylo_local.target_p + rho_bnd * a_bnd * params_ylo_local.target_v + params_ylo_local.drive_h * params_ylo_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_ylo_local.beta) * T4;
                         }
                         else if (params_ylo_local.type == Type::Inflow)
                         {
@@ -1742,6 +1985,12 @@ public:
                         Set::Scalar un_g1 = un_m1 - 2.0 * delta * dun_dy_new;
                         Set::Scalar ut_g1 = ut_m1 - 2.0 * delta * dut_dy_new;
                         Set::Scalar p_g1 = p_m1 - 2.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g1 = rho_bnd + (Set::Scalar)(-1) * delta * drho_dy_new;
+                            un_g1  = un_bnd  + (Set::Scalar)(-1) * delta * dun_dy_new;
+                            ut_g1  = ut_bnd  + (Set::Scalar)(-1) * delta * dut_dy_new;
+                            p_g1   = p_bnd   + (Set::Scalar)(-1) * delta * dp_dy_new;
+                        }
 
                         rho_g1 = amrex::max(rho_g1, small_local);
                         p_g1 = amrex::max(p_g1, 1.0e-6);
@@ -1752,6 +2001,12 @@ public:
                         Set::Scalar un_g2 = -2.0 * un_m1 - 3.0 * un_bnd + 6.0 * un_g1 + 6.0 * delta * dun_dy_new;
                         Set::Scalar ut_g2 = -2.0 * ut_m1 - 3.0 * ut_bnd + 6.0 * ut_g1 + 6.0 * delta * dut_dy_new;
                         Set::Scalar p_g2 = -2.0 * p_m1 - 3.0 * p_bnd + 6.0 * p_g1 + 6.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g2 = rho_bnd + (Set::Scalar)(-2) * delta * drho_dy_new;
+                            un_g2  = un_bnd  + (Set::Scalar)(-2) * delta * dun_dy_new;
+                            ut_g2  = ut_bnd  + (Set::Scalar)(-2) * delta * dut_dy_new;
+                            p_g2   = p_bnd   + (Set::Scalar)(-2) * delta * dp_dy_new;
+                        }
 
                         rho_g2 = amrex::max(rho_g2, small_local);
                         p_g2 = amrex::max(p_g2, 1.0e-6);
@@ -1762,6 +2017,12 @@ public:
                         Set::Scalar un_g3 = 3.0 * un_m1 + 10.0 * un_bnd - 18.0 * un_g1 + 6.0 * un_g2 - 12.0 * delta * dun_dy_new;
                         Set::Scalar ut_g3 = 3.0 * ut_m1 + 10.0 * ut_bnd - 18.0 * ut_g1 + 6.0 * ut_g2 - 12.0 * delta * dut_dy_new;
                         Set::Scalar p_g3 = 3.0 * p_m1 + 10.0 * p_bnd - 18.0 * p_g1 + 6.0 * p_g2 - 12.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g3 = rho_bnd + (Set::Scalar)(-3) * delta * drho_dy_new;
+                            un_g3  = un_bnd  + (Set::Scalar)(-3) * delta * dun_dy_new;
+                            ut_g3  = ut_bnd  + (Set::Scalar)(-3) * delta * dut_dy_new;
+                            p_g3   = p_bnd   + (Set::Scalar)(-3) * delta * dp_dy_new;
+                        }
 
                         rho_g3 = amrex::max(rho_g3, small_local);
                         p_g3 = amrex::max(p_g3, 1.0e-6);
@@ -1772,6 +2033,12 @@ public:
                         Set::Scalar un_g4 = -2.0 * un_m1 - 13.0 * un_bnd + 24.0 * un_g1 - 12.0 * un_g2 + 4.0 * un_g3 + 12.0 * delta * dun_dy_new;
                         Set::Scalar ut_g4 = -2.0 * ut_m1 - 13.0 * ut_bnd + 24.0 * ut_g1 - 12.0 * ut_g2 + 4.0 * ut_g3 + 12.0 * delta * dun_dy_new;
                         Set::Scalar p_g4 = -2.0 * p_m1 - 13.0 * p_bnd + 24.0 * p_g1 - 12.0 * p_g2 + 4.0 * p_g3 + 12.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g4 = rho_bnd + (Set::Scalar)(-4) * delta * drho_dy_new;
+                            un_g4  = un_bnd  + (Set::Scalar)(-4) * delta * dun_dy_new;
+                            ut_g4  = ut_bnd  + (Set::Scalar)(-4) * delta * dut_dy_new;
+                            p_g4   = p_bnd   + (Set::Scalar)(-4) * delta * dp_dy_new;
+                        }
 
                         rho_g4 = amrex::max(rho_g4, small_local);
                         p_g4 = amrex::max(p_g4, 1.0e-6);
@@ -1861,6 +2128,12 @@ public:
                         Set::Scalar dun_dy = (3.0 * un_bnd - 4.0 * un_m1 + un_m2) / (2.0 * delta);
                         Set::Scalar dut_dy = (3.0 * ut_bnd - 4.0 * ut_m1 + ut_m2) / (2.0 * delta);
                         Set::Scalar dp_dy = (3.0 * p_bnd - 4.0 * p_m1 + p_m2) / (2.0 * delta);
+                        if (ghost_mode == 3) {  // 1st-order one-sided derivs: monotone, damps grid-scale k where the 2nd-order stencil gives |R|>1
+                            drho_dy = (Set::Scalar)isign * (rho_bnd - rho_m1) / delta;
+                            dun_dy  = (Set::Scalar)isign * (un_bnd  - un_m1)  / delta;
+                            dut_dy  = (Set::Scalar)isign * (ut_bnd  - ut_m1)  / delta;
+                            dp_dy   = (Set::Scalar)isign * (p_bnd   - p_m1)   / delta;
+                        }
 
                         // =============================================================
                         // STEP 4: Tangential derivatives (centered, 2nd order)
@@ -1930,10 +2203,11 @@ public:
                         }
 #endif
                         Set::Scalar K = params_yhi_local.sigma * (1.0 - M_loc * M_loc) * a_bnd  / (params_yhi_local.L_ref);
+                        const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(3, sc_lkey, i, j_bnd, k, time, p_bnd - params_yhi_local.target_p, a_bnd, sc_r(i, j_bnd, k)) : 0.0;
 
-                        if (params_yhi_local.type == Type::Outflow)
+                        if (params_yhi_local.type == Type::Outflow && !(ss_on && un_bnd >= ss_mach * a_bnd))
                         {
-                            L1 = K * (p_bnd - params_yhi_local.target_p) - (1.0 - params_yhi_local.beta) * T1;
+                            L1 = K * ((p_bnd - rho_bnd * a_bnd * un_bnd) - (params_yhi_local.target_p - rho_bnd * a_bnd * params_yhi_local.target_v + params_yhi_local.drive_h * params_yhi_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_yhi_local.beta) * T1;
                         }
                         else if (params_yhi_local.type == Type::Inflow)
                         {
@@ -1975,6 +2249,12 @@ public:
                         Set::Scalar un_g1 = un_m1 + 2.0 * delta * dun_dy_new;
                         Set::Scalar ut_g1 = ut_m1 + 2.0 * delta * dut_dy_new;
                         Set::Scalar p_g1 = p_m1 + 2.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g1 = rho_bnd + (Set::Scalar)(1) * delta * drho_dy_new;
+                            un_g1  = un_bnd  + (Set::Scalar)(1) * delta * dun_dy_new;
+                            ut_g1  = ut_bnd  + (Set::Scalar)(1) * delta * dut_dy_new;
+                            p_g1   = p_bnd   + (Set::Scalar)(1) * delta * dp_dy_new;
+                        }
 
                         rho_g1 = amrex::max(rho_g1, small_local);
                         p_g1 = amrex::max(p_g1, 1.0e-6);
@@ -1985,6 +2265,12 @@ public:
                         Set::Scalar un_g2 = -2.0 * un_m1 - 3.0 * un_bnd + 6.0 * un_g1 - 6.0 * delta * dun_dy_new;
                         Set::Scalar ut_g2 = -2.0 * ut_m1 - 3.0 * ut_bnd + 6.0 * ut_g1 - 6.0 * delta * dut_dy_new;
                         Set::Scalar p_g2 = -2.0 * p_m1 - 3.0 * p_bnd + 6.0 * p_g1 - 6.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g2 = rho_bnd + (Set::Scalar)(2) * delta * drho_dy_new;
+                            un_g2  = un_bnd  + (Set::Scalar)(2) * delta * dun_dy_new;
+                            ut_g2  = ut_bnd  + (Set::Scalar)(2) * delta * dut_dy_new;
+                            p_g2   = p_bnd   + (Set::Scalar)(2) * delta * dp_dy_new;
+                        }
 
                         rho_g2 = amrex::max(rho_g2, small_local);
                         p_g2 = amrex::max(p_g2, 1.0e-6);
@@ -1995,6 +2281,12 @@ public:
                         Set::Scalar un_g3 = 3.0 * un_m1 + 10.0 * un_bnd - 18.0 * un_g1 + 6.0 * un_g2 + 12.0 * delta * dun_dy_new;
                         Set::Scalar ut_g3 = 3.0 * ut_m1 + 10.0 * ut_bnd - 18.0 * ut_g1 + 6.0 * ut_g2 + 12.0 * delta * dut_dy_new;
                         Set::Scalar p_g3 = 3.0 * p_m1 + 10.0 * p_bnd - 18.0 * p_g1 + 6.0 * p_g2 + 12.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g3 = rho_bnd + (Set::Scalar)(3) * delta * drho_dy_new;
+                            un_g3  = un_bnd  + (Set::Scalar)(3) * delta * dun_dy_new;
+                            ut_g3  = ut_bnd  + (Set::Scalar)(3) * delta * dut_dy_new;
+                            p_g3   = p_bnd   + (Set::Scalar)(3) * delta * dp_dy_new;
+                        }
 
                         rho_g3 = amrex::max(rho_g3, small_local);
                         p_g3 = amrex::max(p_g3, 1.0e-6);
@@ -2005,6 +2297,12 @@ public:
                         Set::Scalar un_g4 = -2.0 * un_m1 - 13.0 * un_bnd + 24.0 * un_g1 - 12.0 * un_g2 + 4.0 * un_g3 - 12.0 * delta * dun_dy_new;
                         Set::Scalar ut_g4 = -2.0 * ut_m1 - 13.0 * ut_bnd + 24.0 * ut_g1 - 12.0 * ut_g2 + 4.0 * ut_g3 - 12.0 * delta * dut_dy_new;
                         Set::Scalar p_g4 = -2.0 * p_m1 - 13.0 * p_bnd + 24.0 * p_g1 - 12.0 * p_g2 + 4.0 * p_g3 - 12.0 * delta * dp_dy_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g4 = rho_bnd + (Set::Scalar)(4) * delta * drho_dy_new;
+                            un_g4  = un_bnd  + (Set::Scalar)(4) * delta * dun_dy_new;
+                            ut_g4  = ut_bnd  + (Set::Scalar)(4) * delta * dut_dy_new;
+                            p_g4   = p_bnd   + (Set::Scalar)(4) * delta * dp_dy_new;
+                        }
 
                         rho_g4 = amrex::max(rho_g4, small_local);
                         p_g4 = amrex::max(p_g4, 1.0e-6);
@@ -2072,6 +2370,12 @@ public:
                         Set::Scalar dun_dx  = (-3.0 * un_bnd  + 4.0 * un_m1  - un_m2 ) / (2.0 * delta);
                         Set::Scalar dut_dx  = (-3.0 * ut_bnd  + 4.0 * ut_m1  - ut_m2 ) / (2.0 * delta);
                         Set::Scalar dp_dx   = (-3.0 * p_bnd   + 4.0 * p_m1   - p_m2  ) / (2.0 * delta);
+                        if (ghost_mode == 3) {  // 1st-order one-sided derivs: monotone, damps grid-scale k where the 2nd-order stencil gives |R|>1
+                            drho_dx = (Set::Scalar)(-1) * (rho_bnd - rho_m1) / delta;
+                            dun_dx  = (Set::Scalar)(-1) * (un_bnd  - un_m1)  / delta;
+                            dut_dx  = (Set::Scalar)(-1) * (ut_bnd  - ut_m1)  / delta;
+                            dp_dx   = (Set::Scalar)(-1) * (p_bnd   - p_m1)   / delta;
+                        }
 
                         // Transverse (x) centered FD.
                         Set::Scalar drho_dy = 0.0, dun_dy = 0.0, dut_dy = 0.0, dp_dy = 0.0;
@@ -2121,9 +2425,10 @@ public:
                             }
                         }
                         Set::Scalar K = params_zlo_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_zlo_local.L_ref);
-                        if (params_zlo_local.type == Type::Outflow)
+                        const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(4, sc_lkey, i, j, k_bnd, time, p_bnd - params_zlo_local.target_p, a_bnd, sc_r(i, j, k_bnd)) : 0.0;
+                        if (params_zlo_local.type == Type::Outflow && !(ss_on && -un_bnd >= ss_mach * a_bnd))
                         {
-                            L4 = K * (p_bnd - params_zlo_local.target_p) - (1.0 - params_zlo_local.beta) * T4;
+                            L4 = K * ((p_bnd + rho_bnd * a_bnd * un_bnd) - (params_zlo_local.target_p + rho_bnd * a_bnd * params_zlo_local.target_u + params_zlo_local.drive_h * params_zlo_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_zlo_local.beta) * T4;
                         }
                         else if (params_zlo_local.type == Type::Inflow)
                         {
@@ -2154,6 +2459,12 @@ public:
                         Set::Scalar un_g1  = un_m1  - 2.0 * delta * dun_dx_new;
                         Set::Scalar ut_g1  = ut_m1  - 2.0 * delta * dut_dx_new;
                         Set::Scalar p_g1   = p_m1   - 2.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g1 = rho_bnd + (Set::Scalar)(-1) * delta * drho_dx_new;
+                            un_g1  = un_bnd  + (Set::Scalar)(-1) * delta * dun_dx_new;
+                            ut_g1  = ut_bnd  + (Set::Scalar)(-1) * delta * dut_dx_new;
+                            p_g1   = p_bnd   + (Set::Scalar)(-1) * delta * dp_dx_new;
+                        }
                         rho_g1 = amrex::max(rho_g1, small_local); p_g1 = amrex::max(p_g1, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd - 1, idir, rho_g1, un_g1, ut_g1, p_g1);
 
@@ -2161,6 +2472,12 @@ public:
                         Set::Scalar un_g2  = -2.0 * un_m1  - 3.0 * un_bnd  + 6.0 * un_g1  + 6.0 * delta * dun_dx_new;
                         Set::Scalar ut_g2  = -2.0 * ut_m1  - 3.0 * ut_bnd  + 6.0 * ut_g1  + 6.0 * delta * dut_dx_new;
                         Set::Scalar p_g2   = -2.0 * p_m1   - 3.0 * p_bnd   + 6.0 * p_g1   + 6.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g2 = rho_bnd + (Set::Scalar)(-2) * delta * drho_dx_new;
+                            un_g2  = un_bnd  + (Set::Scalar)(-2) * delta * dun_dx_new;
+                            ut_g2  = ut_bnd  + (Set::Scalar)(-2) * delta * dut_dx_new;
+                            p_g2   = p_bnd   + (Set::Scalar)(-2) * delta * dp_dx_new;
+                        }
                         rho_g2 = amrex::max(rho_g2, small_local); p_g2 = amrex::max(p_g2, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd - 2, idir, rho_g2, un_g2, ut_g2, p_g2);
 
@@ -2168,6 +2485,12 @@ public:
                         Set::Scalar un_g3  = 3.0 * un_m1  + 10.0 * un_bnd  - 18.0 * un_g1  + 6.0 * un_g2  - 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g3  = 3.0 * ut_m1  + 10.0 * ut_bnd  - 18.0 * ut_g1  + 6.0 * ut_g2  - 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g3   = 3.0 * p_m1   + 10.0 * p_bnd   - 18.0 * p_g1   + 6.0 * p_g2   - 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g3 = rho_bnd + (Set::Scalar)(-3) * delta * drho_dx_new;
+                            un_g3  = un_bnd  + (Set::Scalar)(-3) * delta * dun_dx_new;
+                            ut_g3  = ut_bnd  + (Set::Scalar)(-3) * delta * dut_dx_new;
+                            p_g3   = p_bnd   + (Set::Scalar)(-3) * delta * dp_dx_new;
+                        }
                         rho_g3 = amrex::max(rho_g3, small_local); p_g3 = amrex::max(p_g3, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd - 3, idir, rho_g3, un_g3, ut_g3, p_g3);
 
@@ -2175,6 +2498,12 @@ public:
                         Set::Scalar un_g4  = -2.0 * un_m1  - 13.0 * un_bnd  + 24.0 * un_g1  - 12.0 * un_g2  + 4.0 * un_g3  + 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g4  = -2.0 * ut_m1  - 13.0 * ut_bnd  + 24.0 * ut_g1  - 12.0 * ut_g2  + 4.0 * ut_g3  + 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g4   = -2.0 * p_m1   - 13.0 * p_bnd   + 24.0 * p_g1   - 12.0 * p_g2   + 4.0 * p_g3   + 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g4 = rho_bnd + (Set::Scalar)(-4) * delta * drho_dx_new;
+                            un_g4  = un_bnd  + (Set::Scalar)(-4) * delta * dun_dx_new;
+                            ut_g4  = ut_bnd  + (Set::Scalar)(-4) * delta * dut_dx_new;
+                            p_g4   = p_bnd   + (Set::Scalar)(-4) * delta * dp_dx_new;
+                        }
                         rho_g4 = amrex::max(rho_g4, small_local); p_g4 = amrex::max(p_g4, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd - 4, idir, rho_g4, un_g4, ut_g4, p_g4);
 
@@ -2235,6 +2564,12 @@ public:
                         Set::Scalar dun_dx  = (3.0 * un_bnd  - 4.0 * un_m1  + un_m2 ) / (2.0 * delta);
                         Set::Scalar dut_dx  = (3.0 * ut_bnd  - 4.0 * ut_m1  + ut_m2 ) / (2.0 * delta);
                         Set::Scalar dp_dx   = (3.0 * p_bnd   - 4.0 * p_m1   + p_m2  ) / (2.0 * delta);
+                        if (ghost_mode == 3) {  // 1st-order one-sided derivs: monotone, damps grid-scale k where the 2nd-order stencil gives |R|>1
+                            drho_dx = (Set::Scalar)(+1) * (rho_bnd - rho_m1) / delta;
+                            dun_dx  = (Set::Scalar)(+1) * (un_bnd  - un_m1)  / delta;
+                            dut_dx  = (Set::Scalar)(+1) * (ut_bnd  - ut_m1)  / delta;
+                            dp_dx   = (Set::Scalar)(+1) * (p_bnd   - p_m1)   / delta;
+                        }
 
                         Set::Scalar drho_dy = 0.0, dun_dy = 0.0, dut_dy = 0.0, dp_dy = 0.0;
                         if (i > domain.smallEnd(0) && i < domain.bigEnd(0))
@@ -2283,9 +2618,10 @@ public:
                             }
                         }
                         Set::Scalar K = params_zhi_local.sigma * (1.0 - M_loc * M_loc) * a_bnd / (params_zhi_local.L_ref);
-                        if (params_zhi_local.type == Type::Outflow)
+                        const Set::Scalar Wsc = sc_on ? const_cast<NSCBC4*>(this)->ScatterW(5, sc_lkey, i, j, k_bnd, time, p_bnd - params_zhi_local.target_p, a_bnd, sc_r(i, j, k_bnd)) : 0.0;
+                        if (params_zhi_local.type == Type::Outflow && !(ss_on && un_bnd >= ss_mach * a_bnd))
                         {
-                            L1 = K * (p_bnd - params_zhi_local.target_p) - (1.0 - params_zhi_local.beta) * T1;
+                            L1 = K * ((p_bnd - rho_bnd * a_bnd * un_bnd) - (params_zhi_local.target_p - rho_bnd * a_bnd * params_zhi_local.target_u + params_zhi_local.drive_h * params_zhi_local.dtarget_p_dt / (a_bnd + small_local) + Wsc)) - (1.0 - params_zhi_local.beta) * T1;
                         }
                         else if (params_zhi_local.type == Type::Inflow)
                         {
@@ -2316,6 +2652,12 @@ public:
                         Set::Scalar un_g1  = un_m1  + 2.0 * delta * dun_dx_new;
                         Set::Scalar ut_g1  = ut_m1  + 2.0 * delta * dut_dx_new;
                         Set::Scalar p_g1   = p_m1   + 2.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g1 = rho_bnd + (Set::Scalar)(1) * delta * drho_dx_new;
+                            un_g1  = un_bnd  + (Set::Scalar)(1) * delta * dun_dx_new;
+                            ut_g1  = ut_bnd  + (Set::Scalar)(1) * delta * dut_dx_new;
+                            p_g1   = p_bnd   + (Set::Scalar)(1) * delta * dp_dx_new;
+                        }
                         rho_g1 = amrex::max(rho_g1, small_local); p_g1 = amrex::max(p_g1, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd + 1, idir, rho_g1, un_g1, ut_g1, p_g1);
 
@@ -2323,6 +2665,12 @@ public:
                         Set::Scalar un_g2  = -2.0 * un_m1  - 3.0 * un_bnd  + 6.0 * un_g1  - 6.0 * delta * dun_dx_new;
                         Set::Scalar ut_g2  = -2.0 * ut_m1  - 3.0 * ut_bnd  + 6.0 * ut_g1  - 6.0 * delta * dut_dx_new;
                         Set::Scalar p_g2   = -2.0 * p_m1   - 3.0 * p_bnd   + 6.0 * p_g1   - 6.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g2 = rho_bnd + (Set::Scalar)(2) * delta * drho_dx_new;
+                            un_g2  = un_bnd  + (Set::Scalar)(2) * delta * dun_dx_new;
+                            ut_g2  = ut_bnd  + (Set::Scalar)(2) * delta * dut_dx_new;
+                            p_g2   = p_bnd   + (Set::Scalar)(2) * delta * dp_dx_new;
+                        }
                         rho_g2 = amrex::max(rho_g2, small_local); p_g2 = amrex::max(p_g2, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd + 2, idir, rho_g2, un_g2, ut_g2, p_g2);
 
@@ -2330,6 +2678,12 @@ public:
                         Set::Scalar un_g3  = 3.0 * un_m1  + 10.0 * un_bnd  - 18.0 * un_g1  + 6.0 * un_g2  + 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g3  = 3.0 * ut_m1  + 10.0 * ut_bnd  - 18.0 * ut_g1  + 6.0 * ut_g2  + 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g3   = 3.0 * p_m1   + 10.0 * p_bnd   - 18.0 * p_g1   + 6.0 * p_g2   + 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g3 = rho_bnd + (Set::Scalar)(3) * delta * drho_dx_new;
+                            un_g3  = un_bnd  + (Set::Scalar)(3) * delta * dun_dx_new;
+                            ut_g3  = ut_bnd  + (Set::Scalar)(3) * delta * dut_dx_new;
+                            p_g3   = p_bnd   + (Set::Scalar)(3) * delta * dp_dx_new;
+                        }
                         rho_g3 = amrex::max(rho_g3, small_local); p_g3 = amrex::max(p_g3, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd + 3, idir, rho_g3, un_g3, ut_g3, p_g3);
 
@@ -2337,6 +2691,12 @@ public:
                         Set::Scalar un_g4  = -2.0 * un_m1  - 13.0 * un_bnd  + 24.0 * un_g1  - 12.0 * un_g2  + 4.0 * un_g3  - 12.0 * delta * dun_dx_new;
                         Set::Scalar ut_g4  = -2.0 * ut_m1  - 13.0 * ut_bnd  + 24.0 * ut_g1  - 12.0 * ut_g2  + 4.0 * ut_g3  - 12.0 * delta * dut_dx_new;
                         Set::Scalar p_g4   = -2.0 * p_m1   - 13.0 * p_bnd   + 24.0 * p_g1   - 12.0 * p_g2   + 4.0 * p_g3   - 12.0 * delta * dp_dx_new;
+                        if (ghost_mode >= 2) {  // FV-consistent linear-gradient ghosts (bypass Motheau FD-stencil layers)
+                            rho_g4 = rho_bnd + (Set::Scalar)(4) * delta * drho_dx_new;
+                            un_g4  = un_bnd  + (Set::Scalar)(4) * delta * dun_dx_new;
+                            ut_g4  = ut_bnd  + (Set::Scalar)(4) * delta * dut_dx_new;
+                            p_g4   = p_bnd   + (Set::Scalar)(4) * delta * dp_dx_new;
+                        }
                         rho_g4 = amrex::max(rho_g4, small_local); p_g4 = amrex::max(p_g4, 1.0e-6);
                         set_ghost_cons(eta_arr, rho_arr, M_arr, E_arr, gamma_arr, pi_arr, p_arr, i, j, k_bnd + 4, idir, rho_g4, un_g4, ut_g4, p_g4);
 

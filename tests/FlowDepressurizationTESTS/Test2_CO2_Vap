@@ -23,7 +23,7 @@ dynamictimestep.on = 1
 dynamictimestep.verbose = 1
 dynamictimestep.max = 1e-0
 dynamictimestep.min = 1e-12
-cfl = 0.4
+cfl = 0.9
 
 ### DIMENSIONS ###
 geometry.prob_lo = 0.0 -0.5 0.0
@@ -186,7 +186,6 @@ grav = 9.81
 
 ### SOLVER SETTINGS ###
 Riemann_Solver.type = hllc
-kappa_method = 1
 small = 1e-8
 lagrange = 0.0
 

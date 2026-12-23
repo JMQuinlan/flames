@@ -57,13 +57,12 @@ epsilon = eta.ic.expression.constant.epsilon
 
 ### Advection solver ###
 Riemann_Solver = 2 # Valid Entries: 0:"Roe" / 1:"HLLC" / 2:"HLLE" / 3:"Mixed"
-kappa_method = 2   # Valid Entries: 1:"Regular" / 2:"Runnels Regularization"
 
 ### HYDRO PARAM ###
 # New parameters
 gamma0 = 1.4
 gamma1 = 4.0 # 7.15
-cfl   = 0.4
+cfl   = 0.9
 mu0   = 0.002
 mu1   = 0.04
 
@@ -149,6 +148,23 @@ density.bc.type.ylo = neumann
 density.bc.type.yhi = neumann
 density.bc.val.xlo = 2.99
 
+
+# PER-PHASE partial densities (alpha rho)_k.  rho_eta0/1 are filled directly from
+# their own BC, so a DIRICHLET mixture value would be written into BOTH phases
+# (ghost rho = sum).  Give each phase its own (alpha rho)_k = alpha_k * rho_k.
+density0.bc.type.xhi = neumann
+density0.bc.type.xlo = dirichlet
+density0.bc.val.xlo  = 2.99
+density0.bc.type.ylo = neumann
+density0.bc.type.yhi = neumann
+
+density1.bc.type.xhi = neumann
+density1.bc.type.xlo = dirichlet
+density1.bc.val.xlo  = 0.0
+density1.bc.type.ylo = neumann
+density1.bc.type.yhi = neumann
+
+
 energy.bc.type.xhi = neumann
 energy.bc.type.xlo = dirichlet
 energy.bc.type.ylo = neumann
@@ -189,7 +205,6 @@ u0.ic.constant.value = 0.0
 
 ### ADDITIONAL SOURCES ###
 apply_surface_tension = 1
-apply_buoyancy = 0;
 apply_weight = 0;
 grav = 9.81;
 

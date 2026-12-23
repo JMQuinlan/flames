@@ -29,7 +29,7 @@ dynamictimestep.on = 1
 dynamictimestep.verbose = 1
 dynamictimestep.max = 1e-6
 dynamictimestep.min = 1e-16
-cfl = 0.3
+cfl = 0.9
 
 ### DIMENSIONS ###
 geometry.prob_lo = -0.005 -0.005 0.0  # 1/4 tube left of droplet
@@ -159,4 +159,3 @@ grav = 9.81
 
 ### DEBUGGING ###
 Riemann_Solver.type = hllc
-kappa_method = 1   # Valid Entries: 1:"Regular" / 2:"Runnels Regularization"

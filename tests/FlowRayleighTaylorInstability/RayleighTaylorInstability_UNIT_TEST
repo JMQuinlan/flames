@@ -33,7 +33,7 @@ dynamictimestep.on      = 1
 dynamictimestep.verbose = 1
 dynamictimestep.min     = 1e-12
 dynamictimestep.max     = 1e-0
-cfl = 0.6
+cfl = 0.9
 
 ### DIMENSIONS ###
 geometry.prob_lo     = 0.0 0.0 0.0    # [m]
@@ -146,7 +146,6 @@ u0.ic.expression.region1 = "0.0"
 
 ### PHYSICS FLAGS ###
 apply_surface_tension = 0
-apply_buoyancy        = 0
 apply_weight          = 1            # apply gravity (g below)
 apply_vaporization    = 0
 grav                  = 0.1

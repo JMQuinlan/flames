@@ -1,0 +1,188 @@
+#@ [2d-serial]
+#@ exe=hydro2
+#@ dim=2
+#@
+# ============================================================================
+# [2026-12-16] FlowNozzleCutSolid -- 2D PLANAR CONVERGING-DIVERGING NOZZLE whose walls are a
+# CutSolid (non-solved solid): boxes deep inside the solid do no work.
+#
+#   Air, ideal gas gamma = 1.4, nondimensional reservoir rho0 = 1, p0 = 1/gamma (c0 = 1).
+#   Half-height h(x) (cosine contraction / expansion), throat at x = xt:
+#     inlet  h = hi = 0.5    A/A* = 2   (subsonic,   M = 0.306)
+#     throat h = ht = 0.25   A/A* = 1   (choked,     M = 1)
+#     exit   h = he = 0.5    A/A* = 2   (supersonic, M = 2.197, p/p0 = 0.0935)
+#   Domain [0,4] x [-1,1]; the fluid is |y| < h(x), ~62% of the domain is solid.
+#
+#   xlo: reservoir -- rho, p (per-phase E_k) Dirichlet at the stagnation state, velocity
+#        extrapolated.  xhi: supersonic outflow, zero gradient.  ylo/yhi lie in the solid.
+#   Single-phase: eta = alpha_1 = 1 (pure phase 0, as tests/FlowVortexShed), primitive BC path
+#   (bc.primitive = 1: rho, p, eta prescribed at xlo; per-phase E_k rebuilt from the EOS).
+#
+# Switches used by the tests (command line):
+#   cutsolid.on = 0  solid.wall_flux = 1  apply_embedded_solid = 1   -> the existing sharp static wall
+#   cutsolid.slip = 1                                                -> slip wall (inviscid run)
+#   mu0 = mu1 = 1e-3                                                 -> viscous no-slip run
+# ============================================================================
+plot_file = output
+
+amr.plot_dt          = 2.0
+amr.max_grid_size    = 16
+amr.blocking_factor  = 8
+amr.regrid_int       = 10
+amr.grid_eff         = 0.8
+amr.max_level        = 0
+amr.n_cell           = 256 128        # dx = dy = 1/64
+amr.n_error_buf      = 4
+
+geometry.prob_lo     = 0.0 -1.0 0.0
+geometry.prob_hi     = 4.0  1.0 0.0
+geometry.is_periodic = 0 0 0
+
+timestep            = 1e-4
+dynamictimestep.on  = 1
+dynamictimestep.verbose = 0
+dynamictimestep.max = 5e-3
+dynamictimestep.min = 1e-9
+cfl                 = 0.5
+cfl_v               = 0.3
+nghost              = 4               # sharp-wall surface-normal kernel needs 4
+stop_time           = 8.0             # ~3 flow-through times
+
+# ---------------------------------------------------------------------------
+# NOZZLE WALLS = CUTSOLID (phi = 1 fluid, 0 solid).  No-slip is the default.
+# ---------------------------------------------------------------------------
+cutsolid.on = 1
+cutsolid.slip = 0
+cutsolid.phi.ic.type = expression
+cutsolid.phi.ic.expression.constant.hi  = 0.5
+cutsolid.phi.ic.expression.constant.ht  = 0.25
+cutsolid.phi.ic.expression.constant.he  = 0.5
+cutsolid.phi.ic.expression.constant.xt  = 1.5
+cutsolid.phi.ic.expression.constant.Ld  = 2.5
+cutsolid.phi.ic.expression.constant.eps = 0.0234375   # [2026-12-16] 1.5 dx; phi = tanh(NORMAL signed distance/eps): wall-cell p roughness 6x lower (slip) than the old 0.38-dx vertical-distance profile
+cutsolid.phi.ic.expression.region0 = "0.5*(1.0 + tanh(( ( (x <= xt)*(ht + (hi-ht)*0.5*(1.0 + cos(3.14159265358979*max(x,0.0)/xt))) + (x > xt)*(ht + (he-ht)*0.5*(1.0 - cos(3.14159265358979*min(x-xt,Ld)/Ld))) ) - abs(y) )/sqrt(1.0 + ( (x <= xt)*(-(hi-ht)*0.5*3.14159265358979/xt*sin(3.14159265358979*max(x,0.0)/xt)) + (x > xt)*((he-ht)*0.5*3.14159265358979/Ld*sin(3.14159265358979*min(x-xt,Ld)/Ld)) )*( (x <= xt)*(-(hi-ht)*0.5*3.14159265358979/xt*sin(3.14159265358979*max(x,0.0)/xt)) + (x > xt)*((he-ht)*0.5*3.14159265358979/Ld*sin(3.14159265358979*min(x-xt,Ld)/Ld)) ))/eps))"
+cutsolid.density.ic.type = constant
+cutsolid.density.ic.constant.value = 1.0
+cutsolid.momentum.ic.type = constant
+cutsolid.momentum.ic.constant.value = 0.0 0.0
+cutsolid.pressure.ic.type = constant
+cutsolid.pressure.ic.constant.value = 0.714286
+# the same geometry under solid.* for the cutsolid.on = 0 (plain sharp wall) comparison run
+solid.wall_flux = 1
+solid.slip      = 0
+solid.phi.ic.type = expression
+solid.phi.ic.expression.constant.hi  = 0.5
+solid.phi.ic.expression.constant.ht  = 0.25
+solid.phi.ic.expression.constant.he  = 0.5
+solid.phi.ic.expression.constant.xt  = 1.5
+solid.phi.ic.expression.constant.Ld  = 2.5
+solid.phi.ic.expression.constant.eps = 0.0234375
+solid.phi.ic.expression.region0 = "0.5*(1.0 + tanh(( ( (x <= xt)*(ht + (hi-ht)*0.5*(1.0 + cos(3.14159265358979*max(x,0.0)/xt))) + (x > xt)*(ht + (he-ht)*0.5*(1.0 - cos(3.14159265358979*min(x-xt,Ld)/Ld))) ) - abs(y) )/sqrt(1.0 + ( (x <= xt)*(-(hi-ht)*0.5*3.14159265358979/xt*sin(3.14159265358979*max(x,0.0)/xt)) + (x > xt)*((he-ht)*0.5*3.14159265358979/Ld*sin(3.14159265358979*min(x-xt,Ld)/Ld)) )*( (x <= xt)*(-(hi-ht)*0.5*3.14159265358979/xt*sin(3.14159265358979*max(x,0.0)/xt)) + (x > xt)*((he-ht)*0.5*3.14159265358979/Ld*sin(3.14159265358979*min(x-xt,Ld)/Ld)) ))/eps))"
+solid.density.ic.type = constant
+solid.density.ic.constant.value = 1.0
+solid.momentum.ic.type = constant
+solid.momentum.ic.constant.value = 0.0 0.0
+solid.pressure.ic.type = constant
+solid.pressure.ic.constant.value = 0.714286
+phi_refinement_criterion = 0.1
+
+### ETA (alpha_1) -- pure phase 0 (single ideal gas) ###
+eta.ic.type = constant
+eta.ic.constant.value = 1.0
+eta.bc.type.xlo = dirichlet
+eta.bc.val.xlo  = 1.0
+eta.bc.type.xhi = neumann
+eta.bc.type.ylo = neumann
+eta.bc.type.yhi = neumann
+
+### EOS (ideal gas) ###
+eos0.gamma = 1.4
+eos0.p0    = 0.0
+eos0.cp    = 1005.0
+eos0.cv    = 717.86
+mu0   = 0.0
+# [2026-12-16] heat conduction (k = mu cp / Pr; zero when inviscid). Needed for the no-slip run: without it the
+# wall-cell dissipation heat cannot diffuse and the wall-cell temperature jumps ~40 % cell to cell along the staircase.
+thermal.conduction = 1
+thermal.Pr = 0.72
+mu0_b = 0.0
+eos1.gamma = 1.4
+eos1.p0    = 0.0
+eos1.cp    = 1005.0
+eos1.cv    = 717.86
+mu1   = 0.0
+mu1_b = 0.0
+
+### FLUID IC: reservoir upstream of the throat, low (isentropic) pressure downstream ###
+density0.ic.type = expression
+density0.ic.expression.region0 = "1.0 - 0.82*0.5*(1.0 + tanh((x - 1.5)/0.05))"
+velocity0.ic.type = expression
+velocity0.ic.expression.region0 = "0.0"
+velocity0.ic.expression.region1 = "0.0"
+pressure0.ic.type = expression
+pressure0.ic.expression.region0 = "0.714286*(1.0 - 0.91*0.5*(1.0 + tanh((x - 1.5)/0.05)))"
+density1.ic.type = expression
+density1.ic.expression.region0 = "1.0 - 0.82*0.5*(1.0 + tanh((x - 1.5)/0.05))"
+velocity1.ic.type = expression
+velocity1.ic.expression.region0 = "0.0"
+velocity1.ic.expression.region1 = "0.0"
+pressure1.ic.type = expression
+pressure1.ic.expression.region0 = "0.714286*(1.0 - 0.91*0.5*(1.0 + tanh((x - 1.5)/0.05)))"
+
+epsilon = 0.1
+sigma   = 0.0
+Dv      = 0.0
+pref    = 0.0
+small   = 1e-6
+grav    = 0.0
+
+### BOUNDARY CONDITIONS ###
+density.bc.type.xlo  = dirichlet
+density.bc.val.xlo   = 1.0
+density.bc.type.xhi  = neumann
+density.bc.type.ylo  = neumann
+density.bc.type.yhi  = neumann
+density0.bc.type.xlo = dirichlet
+density0.bc.val.xlo  = 1.0
+density0.bc.type.xhi = neumann
+density0.bc.type.ylo = neumann
+density0.bc.type.yhi = neumann
+density1.bc.type.xlo = dirichlet
+density1.bc.val.xlo  = 0.0
+density1.bc.type.xhi = neumann
+density1.bc.type.ylo = neumann
+density1.bc.type.yhi = neumann
+momentum.bc.type.xlo = neumann neumann
+momentum.bc.type.xhi = neumann neumann
+momentum.bc.type.ylo = neumann neumann
+momentum.bc.type.yhi = neumann neumann
+# primitive BC path: reservoir pressure at xlo, zero gradient elsewhere
+bc.primitive = 1
+pressure.bc.type.xlo = dirichlet
+pressure.bc.val.xlo  = 0.714286
+pressure.bc.type.xhi = neumann
+pressure.bc.type.ylo = neumann
+pressure.bc.type.yhi = neumann
+energy.bc.type.xlo   = dirichlet
+energy.bc.val.xlo    = 1.785714
+energy.bc.type.xhi   = neumann
+energy.bc.type.ylo   = neumann
+energy.bc.type.yhi   = neumann
+
+eta_refinement_criterion   = 1e10
+omega_refinement_criterion = 1e10
+gradu_refinement_criterion = 1e10
+p_refinement_criterion     = 1e10
+rho_refinement_criterion   = 1e10
+cutoff = 1e-16
+
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0 0.0
+q.ic.constant.value  = 0.0 0.0
+
+apply_surface_tension = 0
+apply_weight          = 0
+apply_vaporization    = 0
+
+Riemann_Solver.type = hllc
+Limiter.type        = minmod

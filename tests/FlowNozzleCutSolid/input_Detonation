@@ -1,0 +1,174 @@
+#@ [2d-serial]
+#@ exe=hydro2
+#@ dim=2
+#@
+# ============================================================================
+# [2026-12-17] FlowNozzleCutSolid / DETONATION FROM THE THROAT of a converging-diverging nozzle (CutSolid walls)
+# Written by reference/make_detonation_ic.py (do not edit by hand; edit reference/input_Detonation.tmpl).
+#
+# Gas + chemistry = tests/FlowChemistry/input_1D_Detonation (validated against CJ / ZND): ideal gas gamma = 1.2,
+# cv 5, R 1, one-step Arrhenius Fuel -> Product, Q = 50 R T0, Ta = 20 T0, half-reaction length of the ZND wave = 1.
+#   D_CJ = 6.8095 (M_CJ 6.22),  p_vN = 42.1,  p_CJ = 21.5  (fresh gas p = rho = T = 1).
+# Nozzle (planar, CutSolid SLIP walls, the input deck's cosine shape scaled): half-heights inlet 30, throat 15,
+#   exit 30 half-reaction lengths; throat at x = 60, expansion length 100.  dx = 0.25 = 4 cells per
+#   half-reaction length.  The throat is 30 reaction lengths wide: near the critical width for this mixture, so the
+#   waves entering the widening ducts may survive as detonations or decouple into a shock + deflagration.
+# Fresh Fuel at reservoir stagnation rho0 = p0 = T0 = 1 (T < chem.T_min = 1.5 everywhere: no reaction until shocked).
+# IC: the quasi-1D ISENTROPIC steady nozzle flow (M_in 0.312, M = 1 at the throat, M_exit 2.055; polynomial fit
+#   of A/A*, error 2e-6), with an IGNITION SLAB across the throat, |x - 60| < 5: burnt Product at p 60, rho 2 (T 30),
+#   at rest (the driver of input_1D_Detonation).  Two waves leave the choke point: one UPSTREAM against the subsonic
+#   flow into the converging section, one DOWNSTREAM with the supersonic flow into the diverging section; both see
+#   an area that widens as they travel.
+# Boundaries: zero-gradient at both ends (the shared energy BC cannot hold a reservoir state with a trace phase 0);
+#   the run stops (t = 9) before the upstream wave reaches x = 0, so the inlet only carries the steady inflow.
+# Riemann hlle (hllc carbuncles on grid-aligned detonation fronts: see input_1D_Detonation); minmod.
+# ============================================================================
+plot_file = output
+
+amr.plot_dt          = 0.25
+amr.max_grid_size    = 32
+amr.blocking_factor  = 8
+amr.regrid_int       = 10
+amr.grid_eff         = 0.8
+amr.max_level        = 0
+amr.n_cell           = 640 272        # dx = dy = 0.25
+amr.n_error_buf      = 4
+
+geometry.prob_lo     = 0.0 -34.0 0.0
+geometry.prob_hi     = 160.0 34.0 0.0
+geometry.is_periodic = 0 0 0
+
+timestep            = 1e-4
+dynamictimestep.on  = 1
+dynamictimestep.verbose = 0
+dynamictimestep.max = 1e-2
+dynamictimestep.min = 1e-9
+cfl                 = 0.3
+cfl_v               = 0.3
+nghost              = 4
+stop_time           = 9.0
+
+# ---------------------------------------------------------------------------
+# NOZZLE WALLS = CUTSOLID, slip (inviscid)
+# ---------------------------------------------------------------------------
+cutsolid.on = 1
+cutsolid.slip = 1
+cutsolid.phi.ic.type = expression
+cutsolid.phi.ic.expression.constant.hi  = 30
+cutsolid.phi.ic.expression.constant.ht  = 15
+cutsolid.phi.ic.expression.constant.he  = 30
+cutsolid.phi.ic.expression.constant.xt  = 60
+cutsolid.phi.ic.expression.constant.Ld  = 100
+cutsolid.phi.ic.expression.constant.eps = 0.375     # 1.5 dx, as the input deck
+cutsolid.phi.ic.expression.region0 = "0.5*(1.0 + tanh(( ( (x <= xt)*(ht + (hi-ht)*0.5*(1.0 + cos(3.14159265358979*max(x,0.0)/xt))) + (x > xt)*(ht + (he-ht)*0.5*(1.0 - cos(3.14159265358979*min(x-xt,Ld)/Ld))) ) - abs(y) )/sqrt(1.0 + ( (x <= xt)*(-(hi-ht)*0.5*3.14159265358979/xt*sin(3.14159265358979*max(x,0.0)/xt)) + (x > xt)*((he-ht)*0.5*3.14159265358979/Ld*sin(3.14159265358979*min(x-xt,Ld)/Ld)) )*( (x <= xt)*(-(hi-ht)*0.5*3.14159265358979/xt*sin(3.14159265358979*max(x,0.0)/xt)) + (x > xt)*((he-ht)*0.5*3.14159265358979/Ld*sin(3.14159265358979*min(x-xt,Ld)/Ld)) ))/eps))"
+cutsolid.density.ic.type = constant
+cutsolid.density.ic.constant.value = 1.0
+cutsolid.momentum.ic.type = constant
+cutsolid.momentum.ic.constant.value = 0.0 0.0
+cutsolid.pressure.ic.type = constant
+cutsolid.pressure.ic.constant.value = 1.0          # T = 1 < chem.T_min: the frozen solid never reacts
+phi_refinement_criterion = 0.1
+
+### PHASES: phase 0 a trace (eta = 1e-6) of the same inert gas; phase 1 carries Fuel / Product ###
+eta.ic.type = constant
+eta.ic.constant.value = 1.0e-6
+eos0.gamma = 1.2
+eos0.p0    = 0.0
+eos0.cp = 6.0
+eos0.cv = 5.0
+mu0 = 0.0
+mu0_b = 0.0
+eos1.gamma = 1.2
+eos1.p0    = 0.0
+eos1.cp = 6.0
+eos1.cv = 5.0
+mu1 = 0.0
+mu1_b = 0.0
+thermal.conduction = 0
+thermal.Pr = 0.75
+
+density0.ic.type = expression
+density0.ic.expression.region0 = "(1.0/(1.0 + 0.1*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))))^5*(abs(x - 60) >= 5) + 2.0*(abs(x - 60) < 5)"
+velocity0.ic.type = expression
+velocity0.ic.expression.region0 = "(((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*sqrt(1.2*(1.0/(1.0 + 0.1*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))))))*(abs(x - 60) >= 5)"
+velocity0.ic.expression.region1 = "0.0"
+pressure0.ic.type = expression
+pressure0.ic.expression.region0 = "(1.0/(1.0 + 0.1*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))))^6*(abs(x - 60) >= 5) + 60.0*(abs(x - 60) < 5)"
+density1.ic.type = expression
+density1.ic.expression.region0 = "(1.0/(1.0 + 0.1*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))))^5*(abs(x - 60) >= 5) + 2.0*(abs(x - 60) < 5)"
+velocity1.ic.type = expression
+velocity1.ic.expression.region0 = "(((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*sqrt(1.2*(1.0/(1.0 + 0.1*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))))))*(abs(x - 60) >= 5)"
+velocity1.ic.expression.region1 = "0.0"
+pressure1.ic.type = expression
+pressure1.ic.expression.region0 = "(1.0/(1.0 + 0.1*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))*((x <= 60)*(3.1223663780e-01 + (min(max(x,0.0),60)/60)*(6.7166659839e-05 + (min(max(x,0.0),60)/60)*(4.2903234466e-01 + (min(max(x,0.0),60)/60)*(2.3132544832e-02 + (min(max(x,0.0),60)/60)*(1.4049284739e-01 + (min(max(x,0.0),60)/60)*(4.4756659813e-01 + (min(max(x,0.0),60)/60)*(-6.8485107338e-01 + (min(max(x,0.0),60)/60)*(4.1711585915e-01 + (min(max(x,0.0),60)/60)*(5.1864001828e-01 + (min(max(x,0.0),60)/60)*(-9.9484382003e-01 + (min(max(x,0.0),60)/60)*3.9141231798e-01)))))))))) + (x > 60)*(9.9999834001e-01 + (min(max(x-60,0.0),100)/100)*(1.6477049783e+00 + (min(max(x-60,0.0),100)/100)*(6.0886820477e-01 + (min(max(x-60,0.0),100)/100)*(-1.6011572001e+00 + (min(max(x-60,0.0),100)/100)*(-1.9249746768e+00 + (min(max(x-60,0.0),100)/100)*(5.9647843865e+00 + (min(max(x-60,0.0),100)/100)*(-4.8495508926e+00 + (min(max(x-60,0.0),100)/100)*(-5.8447324294e-01 + (min(max(x-60,0.0),100)/100)*(3.7004585937e+00 + (min(max(x-60,0.0),100)/100)*(-2.4647360703e+00 + (min(max(x-60,0.0),100)/100)*5.5817425949e-01)))))))))))))^6*(abs(x - 60) >= 5) + 60.0*(abs(x - 60) < 5)"
+
+epsilon = 0.1
+sigma   = 0.0
+Dv      = 0.0
+pref    = 0.0
+small   = 1e-6
+grav    = 0.0
+
+### BOUNDARY CONDITIONS (zero gradient; ylo/yhi lie in the solid) ###
+eta.bc.type.xlo = neumann
+eta.bc.type.xhi = neumann
+eta.bc.type.ylo = neumann
+eta.bc.type.yhi = neumann
+density.bc.type.xlo = neumann
+density.bc.type.xhi = neumann
+density.bc.type.ylo = neumann
+density.bc.type.yhi = neumann
+density0.bc.type.xlo = neumann
+density0.bc.type.xhi = neumann
+density0.bc.type.ylo = neumann
+density0.bc.type.yhi = neumann
+density1.bc.type.xlo = neumann
+density1.bc.type.xhi = neumann
+density1.bc.type.ylo = neumann
+density1.bc.type.yhi = neumann
+energy.bc.type.xlo = neumann
+energy.bc.type.xhi = neumann
+energy.bc.type.ylo = neumann
+energy.bc.type.yhi = neumann
+momentum.bc.type.xlo = neumann neumann
+momentum.bc.type.xhi = neumann neumann
+momentum.bc.type.ylo = neumann neumann
+momentum.bc.type.yhi = neumann neumann
+species.bc.type.xlo = neumann
+species.bc.type.xhi = neumann
+species.bc.type.ylo = neumann
+species.bc.type.yhi = neumann
+
+eta_refinement_criterion   = 1e10
+omega_refinement_criterion = 1e10
+gradu_refinement_criterion = 1e10
+p_refinement_criterion     = 1e10
+rho_refinement_criterion   = 1e10
+cutoff = 1e-16
+
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0 0.0
+q.ic.constant.value  = 0.0 0.0
+
+apply_surface_tension = 0
+apply_weight          = 0
+apply_vaporization    = 0
+ablation.on = 0
+
+Riemann_Solver.type = hlle
+Limiter.type        = minmod
+kappa_method        = 1
+
+### CHEMISTRY (= input_1D_Detonation) ###
+species.on = 1
+species.phase1.names = Fuel Product
+species.ic.type = expression
+species.ic.expression.region0 = "1.0*(abs(x - 60) >= 5)"
+species.ic.expression.region1 = "1.0*(abs(x - 60) < 5)"
+chem.on = 1
+chem.reactant = Fuel
+chem.product  = Product
+chem.A  = 16.439737879300335     # half-reaction length of the ZND wave = 1
+chem.Ta = 20.0
+chem.Q  = 50.0
+chem.T_min = 1.5                 # no reaction in the unshocked gas

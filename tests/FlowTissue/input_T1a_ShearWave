@@ -1,0 +1,121 @@
+# ============================================================================
+# FlowTissue / T1-a: standing SHEAR wave in a Kelvin-Voigt tissue strip  [2026-12-16]
+#
+# Periodic strip of soft tissue (rho 1060, stiffened gas gamma 4.4, p_inf 6.0135e8 -> c = 1580 m/s,
+# shear modulus G = elastic.mu0, physical viscosity mu0) given a transverse velocity
+#     v(x, 0) = V sin(k x),   k = 2 pi / L,   u = 0,  uniform p.
+# Kelvin-Voigt dispersion  rho w^2 = (G - i w mu) k^2  for real k: the mode is
+#     v = V e^{-gamma t} [cos(w_d t) + (gamma/w_d) sin(w_d t)] sin(k x),
+#     gamma = mu k^2 / (2 rho),   w_d^2 = G k^2/rho - gamma^2
+# The fitted gamma gives the EFFECTIVE shear viscosity mu_eff = 2 rho gamma / k^2 = mu + mu_num(dx).
+# Phase 0 (eta = 1) is the tissue; phase 1 a trace (1e-6) of water.  Single level (elastic: no AMR).
+#
+# Defaults: L = 64 um, 64 cells (dx = 1 um), G = 10 kPa (c_t = 3.07 m/s, period 20.8 us), mu = 0.
+# Override n_cell, elastic.mu0, mu0 on the command line.
+# Check: python3 tests/FlowTissue/reference/t1a_shear_check.py <run dirs>
+# ============================================================================
+plot_file = ./tests/FlowTissue/output_T1a
+
+Riemann_Solver.type = hllc_elastic
+Limiter.type        = minmod
+nghost = 4
+integration.type    = RungeKutta
+integration.rk.type = 3
+
+elastic.on      = 1
+elastic.law     = 1          # [2026-12-23] neo-Hookean tissue law (required by the tissue models; the Favrie energy is not a tissue law)
+elastic.mu0     = 1.0e4      # tissue shear modulus G [Pa]
+elastic.rhoref0 = 1060.0
+
+eta.ic.type = constant
+eta.ic.constant.value = 0.999999
+epsilon = 1.0e-6
+
+amr.plot_dt = 5.2e-7
+amr.max_level = 0
+amr.max_grid_size = 500000
+amr.blocking_factor = 2
+amr.n_cell = 64 4
+geometry.prob_lo = 0.0     -2.0e-6  0.0
+geometry.prob_hi = 64.0e-6  2.0e-6  0.0
+geometry.is_periodic = 1 1 0
+
+timestep  = 1.0e-10
+dynamictimestep.on  = 1
+dynamictimestep.max = 1.0e-8
+dynamictimestep.min = 1.0e-14
+stop_time = 4.2e-5
+
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0
+q.ic.type = constant
+q.ic.constant.value = 0.0
+
+cfl   = 0.4
+
+# tissue: c^2 = gamma (p + p_inf)/rho = 1580^2 at p = 1e5
+eos0.gamma = 4.4
+eos0.p0 = 6.0135e8
+eos0.cp = 4186.0
+eos0.cv = 3600.0
+# water (trace): c = 1480 m/s
+eos1.gamma = 4.4
+eos1.p0 = 4.978e8
+eos1.cp = 4186.0
+eos1.cv = 3600.0
+
+mu0   = 0.0       # tissue viscosity [Pa s]
+mu1   = 1.0e-3    # water
+sigma = 0.0
+pref = 0.0
+
+density0.ic.type = constant
+density0.ic.constant.value = 1060.0
+velocity0.ic.type = expression
+velocity0.ic.expression.constant.V = 1.0e-3
+velocity0.ic.expression.constant.L = 64.0e-6
+velocity0.ic.expression.region0 = "0.0"
+velocity0.ic.expression.region1 = "V*sin(2.0*3.141592653589793*x/L)"
+pressure0.ic.type = constant
+pressure0.ic.constant.value = 1.0e5
+
+density1.ic.type = constant
+density1.ic.constant.value = 1000.0
+velocity1.ic.type = expression
+velocity1.ic.expression.constant.V = 1.0e-3
+velocity1.ic.expression.constant.L = 64.0e-6
+velocity1.ic.expression.region0 = "0.0"
+velocity1.ic.expression.region1 = "V*sin(2.0*3.141592653589793*x/L)"
+pressure1.ic.type = constant
+pressure1.ic.constant.value = 1.0e5
+
+eta.bc.type.xhi = periodic
+eta.bc.type.xlo = periodic
+eta.bc.type.ylo = periodic
+eta.bc.type.yhi = periodic
+density.bc.type.xhi = periodic
+density.bc.type.xlo = periodic
+density.bc.type.ylo = periodic
+density.bc.type.yhi = periodic
+energy.bc.type.xhi = periodic
+energy.bc.type.xlo = periodic
+energy.bc.type.ylo = periodic
+energy.bc.type.yhi = periodic
+momentum.bc.type.xhi = periodic periodic
+momentum.bc.type.xlo = periodic periodic
+momentum.bc.type.ylo = periodic periodic
+momentum.bc.type.yhi = periodic periodic
+
+eta_refinement_criterion   = 100000.1
+omega_refinement_criterion = 100000.1
+gradu_refinement_criterion = 100000.0
+rho_refinement_criterion   = 100000.0
+p_refinement_criterion     = 100000.0
+
+Dv = 0
+apply_surface_tension = 0
+apply_weight = 0
+apply_vaporization = 0
+apply_ahe   = 1
+ahe.method  = 0
+cutoff = 1e-4

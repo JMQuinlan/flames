@@ -1,0 +1,162 @@
+#@ [acoustic_bc_1d]
+#@ exe=hydro2
+#@ dim=2
+#@
+# =============================================================================
+# TIME-DEPENDENT PRIMITIVE BC TEST -- sinusoidal acoustic source (1D)
+# =============================================================================
+# First exercise of the primitive/phase-specific BC path (bc.primitive=1, see
+# bin/PrimitiveBC.md).  A sinusoidal pressure wave is injected at the LEFT (xlo)
+# boundary via a time-dependent Dirichlet primitive BC.  To inject a CLEAN
+# right-traveling acoustic wave (impedance matched, minimal source reflection)
+# all three primitives are perturbed consistently with linear acoustics:
+#
+#   p'(0,t)   = amp * sin(omega t)
+#   u'(0,t)   = p'/(rho0 c0)      ->  M_x'(0,t) = p'/c0          = (amp/c0)  sin
+#   rho'(0,t) = p'/c0^2           ->  rho (0,t) = rho0 + p'/c0^2 = (amp/c0sq) sin
+#
+# Base state: rho0=1, p0=1, ideal-gas air (gamma=1.4, pi=0) -> c0=sqrt(1.4)=1.18322.
+#
+# Geometry: 1D unit test (thin y, periodic) like FlowRiemannUnitTests, fast.
+#   xlo = time-dependent primitive Dirichlet (the source)
+#   xhi = neumann (approx outflow; non-reflecting only while wave is mid-domain)
+#   ylo/yhi = periodic
+#
+# Analytical reference (d'Alembert right-traveling wave, valid before the front
+# reaches xhi):  p(x,t) = p0 + amp*sin(omega*(t - x/c0)) * H(t - x/c0).
+# Compare with tests/FlowAcoustic/AcousticBC.py.
+#
+# stop_time chosen so the front (x = c0*t) stays inside the domain: c0*0.7 = 0.83.
+# =============================================================================
+
+alamo.program = hydro2
+
+### OUTPUT ###
+plot_file   = ./tests/FlowAcoustic/output_AcousticBC
+amr.plot_dt = 0.01
+amr.max_level = 0
+amr.max_grid_size = 500000
+amr.blocking_factor = 2
+amr.grid_eff = 0.8
+amr.n_cell = 400 4
+
+nghost = 2
+
+### DIMENSIONS ###
+geometry.prob_lo = 0.0  -0.01  0.0
+geometry.prob_hi = 1.0   0.01  0.0
+geometry.is_periodic = 0 1 0
+
+### TIME STEP ###
+timestep  = 5.0e-4         # < CFL limit 0.4*dx/c0 = 8.5e-4
+cfl       = 0.9
+stop_time = 0.7
+
+### DIFFUSE INTERFACE (single phase: eta=0 -> phase 1 active, frozen) ###
+eta.ic.type = constant
+eta.ic.constant.value = 0.0
+epsilon = 0.005
+
+### DIFFUSE BOUNDARY SOURCES ###
+m0.ic.constant.value = 0.0
+u0.ic.constant.value = 0.0
+q.ic.type = constant
+q.ic.constant.value = 0.0
+
+### SOLVER ###
+Riemann_Solver.type = hllc
+
+### EOS - IDEAL GAS (AIR) ###
+eos0.gamma = 1.4
+eos0.p0 = 0.0
+eos0.cp = 1004.5
+eos0.cv = 717.5
+eos1.gamma = 1.4
+eos1.p0 = 0.0
+eos1.cp = 1004.5
+eos1.cv = 717.5
+
+### VISCOSITY ###
+mu0 = 0.0
+mu1 = 0.0
+
+### SURFACE TENSION ###
+sigma = 0.0
+pref  = 0.0
+
+### INITIAL CONDITIONS - uniform base state at rest (wave enters from xlo) ###
+density0.ic.type = expression
+density0.ic.expression.region0 = "1.0"
+density1.ic.type = expression
+density1.ic.expression.region0 = "1.0"
+
+velocity0.ic.type = expression
+velocity0.ic.expression.region0 = "0.0"
+velocity0.ic.expression.region1 = "0.0"
+velocity1.ic.type = expression
+velocity1.ic.expression.region0 = "0.0"
+velocity1.ic.expression.region1 = "0.0"
+
+pressure0.ic.type = expression
+pressure0.ic.expression.region0 = "0.0"
+pressure1.ic.type = expression
+pressure1.ic.expression.region0 = "1.0"
+
+# =============================================================================
+# NSCBC BOUNDARY CONDITIONS -- the drive enters through the incoming
+# characteristic instead of a primitive Dirichlet value.
+# =============================================================================
+# This file is input_AcousticBC with ONLY the boundary block swapped, so any
+# difference against that test is attributable to the BC and nothing else.
+nghost = 4                      # selects NSCBC4, which carries the drive
+
+density.bc.type.xlo  = nscbc_outflow
+density.bc.type.xhi  = nscbc_outflow
+energy.bc.type.xlo   = nscbc_outflow
+energy.bc.type.xhi   = nscbc_outflow
+momentum.bc.type.xlo = nscbc_outflow nscbc_outflow
+momentum.bc.type.xhi = nscbc_outflow nscbc_outflow
+eta.bc.type.xlo = neumann
+eta.bc.type.xhi = neumann
+
+
+# y faces are PERIODIC via geometry.is_periodic, but the BC objects must be told
+# so explicitly: an undeclared face does NOT inherit periodicity from geometry,
+# it takes the default fill.  With only 4 cells in y and nghost = 4 the y-ghost
+# region spans the whole domain, so a wrong y ghost corrupts EVERY cell -- which
+# looks exactly like a uniform volumetric mass sink and is easily mistaken for a
+# solver bug.  (Cost me a long debug; see input_AcousticBC, which gets this right.)
+density.bc.type.ylo  = periodic
+density.bc.type.yhi  = periodic
+energy.bc.type.ylo   = periodic
+energy.bc.type.yhi   = periodic
+momentum.bc.type.ylo = periodic periodic
+momentum.bc.type.yhi = periodic periodic
+eta.bc.type.ylo = periodic
+eta.bc.type.yhi = periodic
+
+nscbc.small = 1.0e-10
+
+nscbc.xlo.type     = outflow
+nscbc.xlo.target_p = 1.0
+nscbc.xlo.sigma    = 0.6
+nscbc.xlo.beta     = 0.5
+nscbc.xlo.L_ref    = 0.05
+nscbc.xlo.target_u = 0.0
+nscbc.xlo.target_v = 0.0
+nscbc.xlo.drive_amp   = 0.01
+nscbc.xlo.drive_omega = 31.415926536
+
+nscbc.xhi.type     = outflow
+nscbc.xhi.target_p = 1.0
+nscbc.xhi.sigma    = 0.6
+nscbc.xhi.beta     = 0.5
+nscbc.xhi.L_ref    = 0.05
+nscbc.xhi.target_u = 0.0
+nscbc.xhi.target_v = 0.0
+### REFINEMENT CRITERIA (DISABLED) ###
+eta_refinement_criterion   = 1000.0
+omega_refinement_criterion = 1000.0
+gradu_refinement_criterion = 1000.0
+rho_refinement_criterion   = 1000.0
+p_refinement_criterion     = 1000.0

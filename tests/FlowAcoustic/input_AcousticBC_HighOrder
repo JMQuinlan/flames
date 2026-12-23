@@ -43,7 +43,7 @@ geometry.is_periodic = 0 1 0
 
 ### TIME STEP ###
 timestep  = 8.0e-4         # CFL ~0.38 (limit 0.4*dx/c0 = 8.5e-4)
-cfl       = 0.4
+cfl       = 0.9
 stop_time = 0.7
 
 ### DIFFUSE INTERFACE (single phase: eta=0 -> phase 1 active, frozen) ###
@@ -126,6 +126,33 @@ density.bc.type.xhi = neumann
 density.bc.val.xhi  = "0.0"
 density.bc.type.ylo = periodic
 density.bc.type.yhi = periodic
+
+
+# PER-PHASE partial densities (alpha rho)_k.  rho_eta0/1 are filled directly from
+# their own BC, so a DIRICHLET mixture value would be written into BOTH phases
+# (ghost rho = sum).  Give each phase its own (alpha rho)_k = alpha_k * rho_k.
+density0.bc.constant.rho_base = 1.0
+density0.bc.constant.amp = 0.01
+density0.bc.constant.c0sq = 1.4
+density0.bc.constant.omega = 31.415926536
+density0.bc.type.xlo = dirichlet
+density0.bc.val.xlo  = "0.0"
+density0.bc.type.xhi = neumann
+density0.bc.val.xhi  = "0.0"
+density0.bc.type.ylo = periodic
+density0.bc.type.yhi = periodic
+
+density1.bc.constant.rho_base = 1.0
+density1.bc.constant.amp = 0.01
+density1.bc.constant.c0sq = 1.4
+density1.bc.constant.omega = 31.415926536
+density1.bc.type.xlo = dirichlet
+density1.bc.val.xlo  = "rho_base + (amp/c0sq)*sin(omega*t)"
+density1.bc.type.xhi = neumann
+density1.bc.val.xhi  = "0.0"
+density1.bc.type.ylo = periodic
+density1.bc.type.yhi = periodic
+
 
 # ---- MOMENTUM: M_x = p'/c0 on xlo (impedance-matched right-traveling wave) ----
 momentum.bc.constant.amp   = 0.01

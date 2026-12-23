@@ -83,7 +83,7 @@ timestep            = 1.0e-12
 dynamictimestep.on  = 1
 dynamictimestep.max = 1.0e-3
 dynamictimestep.min = 1.0e-9
-cfl                 = 0.4
+cfl                 = 0.9
 stop_time           = 0.2
 
 ### FORCED SOURCE (off) ###
@@ -154,18 +154,12 @@ gradu_refinement_criterion = 100000.0
 rho_refinement_criterion   = 100000.0
 p_refinement_criterion     = 100000.0
 
-kappa_method = 1
 Dv = 0
 g  = 0.0
 apply_surface_tension = 0
 apply_weight          = 0
 apply_vaporization    = 0
 
-apply_sharpening     = 0
-sharpening_frequency = 100
-reinit_max_iter      = 50
-reinit_tolerance     = 1e-6
-omega_relax          = 0.5
 """
 
 

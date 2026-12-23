@@ -22,6 +22,8 @@ yt.funcs.mylog.setLevel(40)
 
 # Output directory
 amrex_output_dir = r'../../../bin/tests/FlowMiscPlots/output_AMReX_Example'
+import sys
+if len(sys.argv) > 1: amrex_output_dir = sys.argv[1]   # optional: output folder on the command line
 case_name = 'Eta_Field_Mesh'
 
 # Plot 1: Full view bounds
@@ -455,3 +457,87 @@ print("  - ALL individual cell lines shown in black (Cartesian grid)")
 print("  - Red dashed box in full view indicates zoom region")
 print("  - Zoomed view clearly shows AMR mesh refinement with all cell boundaries")
 print("  - Colorbars on individual plots match the height of the plot axes")
+
+
+# ============================================================================
+# PAPER FIGURE (2026-12-01): drawn at its printed size -- one journal column (main.tex geometry margin=1in:
+# \columnwidth = 225.9 pt = 3.125 in), 8 pt text, no titles.  Drawing every cell edge of every level as a vector
+# line turned the refined band solid black and hid eta, so here:
+#   (a) full view: eta + the OUTLINE of each refinement level (where the finest level present changes);
+#   (b) zoom:      eta + the edges of the LEAF cells only (finest level present at each point), rasterized as thin
+#                  translucent pixel lines, so coarse cells hidden under finer patches are not drawn.
+# ============================================================================
+PAPER_W = 3.125         # in
+PAPER_FONT = 8.0        # pt
+PAPER_DPI = 600
+from matplotlib.colors import ListedColormap
+
+def leaf_maps(ds, x0, x1, y0, y1, n):
+    """n x n pixel maps over [x0,x1]x[y0,y1]: finest level present, and a leaf-cell id (level, i, j)."""
+    xs = x0 + (np.arange(n) + 0.5) * (x1 - x0) / n
+    ys = y0 + (np.arange(n) + 0.5) * (y1 - y0) / n
+    lev = np.full((n, n), -1, int)
+    ci = np.zeros((n, n), np.int64); cj = np.zeros((n, n), np.int64)
+    dle = ds.domain_left_edge.to_ndarray()
+    for g in sorted(ds.index.grids, key=lambda g: g.Level):          # coarse first, finer overwrite
+        le = g.LeftEdge.to_ndarray(); re = g.RightEdge.to_ndarray()
+        ix = np.where((xs >= le[0]) & (xs < re[0]))[0]; iy = np.where((ys >= le[1]) & (ys < re[1]))[0]
+        if len(ix) == 0 or len(iy) == 0:
+            continue
+        dx = (re[0] - le[0]) / g.ActiveDimensions[0]; dy = (re[1] - le[1]) / g.ActiveDimensions[1]
+        sx = np.floor((xs[ix] - dle[0]) / dx).astype(np.int64); sy = np.floor((ys[iy] - dle[1]) / dy).astype(np.int64)
+        lev[np.ix_(iy, ix)] = g.Level
+        ci[np.ix_(iy, ix)] = sx[None, :]; cj[np.ix_(iy, ix)] = sy[:, None]
+    return lev, ci + 1000003 * cj + 10**13 * lev
+
+def edges(idmap, width=1):
+    """Edge mask where the id changes, thickened to `width` pixels (1 px = 1/PAPER_DPI in = 0.12 pt)."""
+    e = np.zeros(idmap.shape, bool)
+    e[:, 1:] |= idmap[:, 1:] != idmap[:, :-1]
+    e[1:, :] |= idmap[1:, :] != idmap[:-1, :]
+    out = e.copy()
+    for k in range(1, width):                     # grow toward both sides alternately
+        sh = (k + 1) // 2 * (1 if k % 2 else -1)
+        out |= np.roll(e, sh, 0) | np.roll(e, sh, 1)
+    return out
+
+with plt.rc_context({"font.size": PAPER_FONT, "axes.labelsize": PAPER_FONT, "xtick.labelsize": PAPER_FONT - 1,
+                     "ytick.labelsize": PAPER_FONT - 1, "legend.fontsize": PAPER_FONT - 1, "axes.linewidth": 0.6,
+                     "xtick.major.width": 0.6, "ytick.major.width": 0.6, "font.family": "serif",
+                     "mathtext.fontset": "dejavuserif"}):
+    figp = plt.figure(figsize=(PAPER_W, 2.05))
+    axa = figp.add_axes([0.15, 0.36, 0.35, 0.62])
+    axb = figp.add_axes([0.635, 0.36, 0.35, 0.62])
+    um = 1.0e3   # m -> mm
+    cm_eta = plt.get_cmap("YlGnBu")
+    cm_eta = ListedColormap(cm_eta(np.linspace(0.08, 0.72, 256)))   # light end only: mesh lines stay readable
+    npx = int(round(0.35 * PAPER_W * PAPER_DPI))                     # one map pixel per printed dot
+    views = ((axa, (x_min_full, x_max_full, y_min_full, y_max_full), eta_full, "(a) Full", "level"),
+             (axb, (x_min_zoom, x_max_zoom, y_min_zoom, y_max_zoom), eta_zoom, "(b) Zoom", "cells"))
+    for ax, (x0, x1, y0, y1), eta_img, tag, mode in views:
+        ext = [x0 * um, x1 * um, y0 * um, y1 * um]
+        im = ax.imshow(eta_img, extent=ext, origin='lower', cmap=cm_eta, vmin=0.0, vmax=1.0, interpolation='bilinear')
+        lev, ids = leaf_maps(ds, x0, x1, y0, y1, npx)
+        # every leaf cell: thin translucent line; where two refinement levels meet: thick opaque line
+        ov = np.zeros(lev.shape + (4,))
+        ov[edges(ids, width=2 if mode == "level" else 3)] = (0.10, 0.10, 0.12, 0.45)    # ~0.24 pt (a) / 0.36 pt (b)
+        ov[edges(lev, width=5)] = (0.05, 0.05, 0.08, 0.95)                               # ~0.6 pt level boundaries
+        ax.imshow(ov, extent=ext, origin='lower', interpolation='nearest')
+        ax.set_xlim(ext[0], ext[1]); ax.set_ylim(ext[2], ext[3]); ax.set_aspect('equal')
+        ax.set_xlabel(r'$x$ (mm)'); ax.set_ylabel(r'$y$ (mm)', labelpad=1)
+        ax.tick_params(length=2.5, pad=1.5)
+        ax.text(0.03, 0.97, tag, transform=ax.transAxes, ha='left', va='top', fontsize=PAPER_FONT - 1,
+                bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none'))
+    axa.add_patch(patches.Rectangle((x_min_zoom * um, y_min_zoom * um), (x_max_zoom - x_min_zoom) * um,
+                                    (y_max_zoom - y_min_zoom) * um, linewidth=0.9, edgecolor='#D62728',
+                                    facecolor='none'))
+    axa.locator_params(nbins=5); axb.locator_params(nbins=4)
+    cax = figp.add_axes([0.25, 0.135, 0.55, 0.033])
+    cb = figp.colorbar(im, cax=cax, orientation='horizontal')
+    cb.set_label(r'$\eta$', labelpad=1); cb.ax.tick_params(length=2, pad=1, labelsize=PAPER_FONT - 1)
+    cb.outline.set_linewidth(0.5)
+    out = f'./Images/{case_name}_combined_paper'
+    for fmt in ('png', 'eps', 'pdf'):
+        figp.savefig(out + '.' + fmt, dpi=PAPER_DPI)
+    print(f"\nSaved: {out}.png/.eps/.pdf  ({PAPER_W} in wide, {PAPER_FONT} pt text, no titles)")
+    plt.close(figp)

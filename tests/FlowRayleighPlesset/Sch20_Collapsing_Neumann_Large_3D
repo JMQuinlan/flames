@@ -49,7 +49,7 @@
 #     studies of R_min / tau_c.
 # =============================================================================
 
-alamo.program = hydro2
+alamo.program = hydro2 
 
 ### OUTPUT ###
 # plot_file = ./tests/FlowRayleighPlesset/output_Sch20_Collapsing_Neumann_3D
@@ -84,7 +84,7 @@ dynamictimestep.on      = 1
 dynamictimestep.verbose = 0
 dynamictimestep.max     = 1.0e-6
 dynamictimestep.min     = 1.0e-14
-cfl                     = 0.4
+cfl                     = 0.9
 
 ### DIMENSIONS ###
 geometry.prob_lo     =  0.0  0.0  0.0
@@ -96,7 +96,6 @@ stop_time            = 4.0e-4      # ~ 1.55 tau_c -- collapse + first rebound
 # eta = 0 inside bubble (gas, phase 1), eta = 1 outside (liquid, phase 0).
 eta.ic.type = expression
 eta.ic.expression.constant.epsilon = 0.0002     # ~ 2 cells across the band
-#eta.ic.expression.constant.epsilon = 0.0016     # ~ 2 cells across the band
 eta.ic.expression.constant.R0      = 0.02
 eta.ic.expression.region0 = "0.5*(1 + tanh((sqrt(x*x + y*y + z*z) - R0)/epsilon))"
 epsilon = eta.ic.expression.constant.epsilon
@@ -196,21 +195,20 @@ q.ic.constant.value  = 0.0 0.0
 
 ### PHYSICS FLAGS ###
 apply_surface_tension = 0
-apply_buoyancy        = 0
 apply_weight          = 0
 apply_vaporization    = 0
 grav                  = 0.0
 
 ### NUMERICS -- Sch20 nominal: WENO3 + SSPRK3 (project-standard for Sch20 tests) ###
 Riemann_Solver.type = hllc
-Limiter.type        = weno3
+Limiter.type        = muscl2
 integration.type    = RungeKutta
 integration.rk.type = 3
-kappa_method        = 1
 
-apply_sharpening     = 0
-sharpening_frequency = 50
-reinit_max_iter      = 100
-reinit_tolerance     = 1e-6
-omega_relax          = 0.5
-relax_diag           = 1
+relax_diag           = 0
+
+# Disable the trace-phase slaving of the relaxation Newton inputs for this
+# collapse-dominated run: full slaving freezes alpha for eta < slave_lo,
+# widening the no-relaxation zone 100x past `cutoff` and flooring the gas
+# volume early (R_min/R0 0.21 vs 0.03 with BASE relax semantics).  The
+# p_floored guard in RelaxAndReinit still protects the band tail.

@@ -11,7 +11,7 @@
 //
 // STABILITY MODIFICATIONS (matching professor's working implementation):
 //   - Uses 1st-order FD instead of 2nd-order to eliminate amplification
-//   - Uses simple linear extrapolation for 2nd ghost cell (2× vs 6× amplification)
+//   - Uses simple linear extrapolation for 2nd ghost cell (2x vs 6x amplification)
 //   - Writes gamma, pi, pressure to ghost cells for Riemann solver
 //   - Extensive NaN guards and fallback to boundary state
 
@@ -83,6 +83,9 @@ NSCBC::BoundaryParams NSCBC::ParseFace(IO::ParmParse &pp, std::string face_name)
     pp.query((face_name + ".target_w").c_str(), params.target_w);
     pp.query((face_name + ".target_T").c_str(), params.target_T);
     pp.query((face_name + ".target_p").c_str(), params.target_p);
+    pp.query((face_name + ".drive_amp").c_str(),   params.drive_amp);
+    pp.query((face_name + ".drive_omega").c_str(), params.drive_omega);
+    pp.query((face_name + ".drive_phase").c_str(), params.drive_phase);
 
     // Parse relaxation coefficients
     pp.query((face_name + ".relax_u").c_str(), params.relax_u);

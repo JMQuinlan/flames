@@ -44,7 +44,7 @@ dynamictimestep.on  = 1
 dynamictimestep.verbose = 0
 dynamictimestep.max = 5e-3
 dynamictimestep.min = 1e-10
-cfl                 = 0.3             # supersonic
+cfl                 = 0.9             # supersonic
 cfl_v               = 0.3
 stop_time           = 18.0             # ~5 flow-through times (L/U = 12/3 = 4.0)
 
@@ -133,6 +133,23 @@ density.bc.type.xhi  = neumann
 density.bc.type.ylo  = neumann
 density.bc.type.yhi  = neumann
 
+
+# PER-PHASE partial densities (alpha rho)_k.  rho_eta0/1 are filled directly from
+# their own BC, so a DIRICHLET mixture value would be written into BOTH phases
+# (ghost rho = sum).  Give each phase its own (alpha rho)_k = alpha_k * rho_k.
+density0.bc.type.xlo = dirichlet
+density0.bc.val.xlo  = 0.5
+density0.bc.type.xhi = neumann
+density0.bc.type.ylo = neumann
+density0.bc.type.yhi = neumann
+
+density1.bc.type.xlo = dirichlet
+density1.bc.val.xlo  = 0.5
+density1.bc.type.xhi = neumann
+density1.bc.type.ylo = neumann
+density1.bc.type.yhi = neumann
+
+
 momentum.bc.type.xlo = dirichlet dirichlet
 momentum.bc.val.xlo  = 3.0 0.0
 momentum.bc.type.xhi = neumann neumann
@@ -149,8 +166,8 @@ energy.bc.type.yhi   = neumann
 eta_refinement_criterion   = 1e10
 omega_refinement_criterion = 1e10
 gradu_refinement_criterion = 1e10
-p_refinement_criterion     = 0.5
-rho_refinement_criterion   = 0.2
+p_refinement_criterion     = 1.5        # CODE units (p1=0.714): Ma3 shock Dp~6.7; ~22%, tags bow shock
+rho_refinement_criterion   = 6.0        # CODE units > max Drho(5.0) -> density OFF; pressure drives (0.5 would NOT disable here)
 cutoff = 1e-16
 
 ### SOURCE TERMS ###
@@ -164,5 +181,3 @@ apply_vaporization    = 0
 ### SOLVER ###
 Riemann_Solver.type = hllc
 Limiter.type        = minmod
-kappa_method        = 1
-apply_sharpening    = 0

@@ -34,7 +34,8 @@ Integrator::Parse(Integrator &value, IO::ParmParse &pp)
         // Nominal timestep on amrlev = 0
         pp.query_required("timestep", value.timestep, Unit::Time());      
         pp.query_default("restart", value.restart_file_cell,"");       // Name of restart file to read from
-        pp.query_default("restart_cell", value.restart_file_cell,"");  // Name of cell-fab restart file to read from
+        // Name of cell-fab restart file to read from (same as restart; it used to reset restart to "" when not given)
+        pp.query_default("restart_cell", value.restart_file_cell, std::string(value.restart_file_cell));
         pp.query_default("restart_node", value.restart_file_node,"");  // Name of node-fab restart file to read from
     }
     {
@@ -153,12 +154,12 @@ Integrator::Parse(Integrator &value, IO::ParmParse &pp)
 
         std::string str;
         // Type of time integration to use (see amrex::TimeIntegrator for more details)
-        pp.query_validate("integration.type", str, {"ForwardEuler","RungeKutta"});
+        pp.query_validate("integration.type", str, {"RungeKutta","ForwardEuler"});   // [2026-11-24] default RK (06 configuration; was ForwardEuler)
         if (str == "RungeKutta")
         {
             int type;
             // If RungeKutta specified, which order to use (3=SSPRK3, 4=RK4)
-            pp.query_validate("integration.rk.type", type, {1,2,3,4});
+            pp.query_validate("integration.rk.type", type, {3,1,2,4});   // [2026-11-24] default SSPRK3 (was 1)
         }
     }
 
@@ -436,6 +437,10 @@ Integrator::FillPatch(int lev, amrex::Real time,
             mapper = &amrex::cell_cons_interp;
 
         amrex::Vector<amrex::BCRec> bcs(destination_mf.nComp(), physbc.GetBCRec()); // todo
+        if (bcs[0].lo(0) == amrex::BCType::bogus)
+            Util::Warning(INFO, "FillPatch with BOGUS BCRec (ncomp=", destination_mf.nComp(),
+                          ", nghost=", destination_mf.nGrow(), "): slope stencils at physical "
+                          "boundaries will read unfilled cells");
         amrex::FillPatchTwoLevels(destination_mf, time, cmf, ctime, fmf, ftime,
             0, icomp, destination_mf.nComp(), geom[lev - 1], geom[lev],
             physbc, 0,
@@ -573,7 +578,7 @@ Integrator::Restart(const std::string dirname, bool a_nodal)
 
     // Current time
     Set::Scalar tmp_time = 0.0;
-    std::getline(is, line); tmp_time = std::stof(line); Util::Message(INFO, "Current time: ", tmp_time);
+    std::getline(is, line); tmp_time = std::stod(line); Util::Message(INFO, "Current time: ", tmp_time);
     for (int i = 0; i < max_level + 1; i++)
     {
         t_new[i] = tmp_time; t_old[i] = tmp_time;
@@ -657,7 +662,27 @@ Integrator::Restart(const std::string dirname, bool a_nodal)
             }
         else
             for (int i = 0; i < cell.number_of_fabs; i++)
+            {
                 (*cell.fab_array[i])[lev].reset(new amrex::MultiFab(grids[lev], dmap[lev], cell.ncomp_array[i], cell.nghost_array[i]));
+                // fields that are not in the plotfile start from zero, as in MakeNewLevelFromScratch (they were left
+                // uninitialized, which gave garbage velocities after a Hydro2 restart)
+                (*cell.fab_array[i])[lev]->setVal(0.0);
+            }
+        // Do the per-level setup a fresh start does (MakeNewLevelFromScratch: base fields, then Initialize) before
+        // the plotfile data is copied in.  Initialize also builds things that are not fields (Hydro2: the reflux
+        // FluxRegister / cc_fluxes scratch, BC geometry, helper fields that are not written out); a restart that
+        // skipped it ran without them and blew up at the walls a few steps after restarting.  Fields that are in
+        // the plotfile are overwritten below; fields that are not keep their initial-condition values.
+        // Only for cell-only integrators: Initialize may touch node fabs, which are not allocated in this pass.
+        const bool restart_initialize = !a_nodal && node.number_of_fabs == 0;
+        if (restart_initialize)
+        {
+            for (unsigned int n = 0; n < m_basefields_cell.size(); n++)
+                m_basefields_cell[n]->MakeNewLevelFromScratch(lev, t_new[lev], grids[lev], dmap[lev]);
+            for (unsigned int n = 0; n < m_basefields.size(); n++)
+                m_basefields[n]->MakeNewLevelFromScratch(lev, t_new[lev], grids[lev], dmap[lev]);
+            Initialize(lev);
+        }
         for (int i = 0; i < tmp_numfabs; i++)
         {
             bool match = false;
@@ -693,7 +718,9 @@ Integrator::Restart(const std::string dirname, bool a_nodal)
                         {
                             match = true;
                             Util::Message(INFO, "Initializing ", cell.name_array[j][k], "; ncomp=", cell.ncomp_array[j], "; nghost=", cell.nghost_array[j], " with ", tmp_name_array[i]);
-                            amrex::MultiFab::Copy(*((*cell.fab_array[j])[lev]).get(), tmpdata[lev], i, k, 1, 0 /*cell.nghost_array[j]*/);
+                            // VisMF::Read gives tmpdata its own DistributionMapping, which need not match dmap[lev] (seen at 8 and 16
+                            // ranks: a plain Copy scattered garbage/NaN into level-3 cells on restart).  ParallelCopy is layout-safe.
+                            (*cell.fab_array[j])[lev]->ParallelCopy(tmpdata[lev], i, k, 1);
                         }
                     }
                     Util::RealFillBoundary(*(*cell.fab_array[j])[lev].get(), geom[lev]);
@@ -702,13 +729,16 @@ Integrator::Restart(const std::string dirname, bool a_nodal)
             if (!match) Util::Warning(INFO, "Fab ", tmp_name_array[i], " is in the restart file, but there is no fab with that name here.");
         }
 
-        for (unsigned int n = 0; n < m_basefields_cell.size(); n++)
+        if (!restart_initialize)
         {
-            m_basefields_cell[n]->MakeNewLevelFromScratch(lev, t_new[lev], grids[lev], dmap[lev]);
-        }
-        for (unsigned int n = 0; n < m_basefields.size(); n++)
-        {
-            m_basefields[n]->MakeNewLevelFromScratch(lev, t_new[lev], grids[lev], dmap[lev]);
+            for (unsigned int n = 0; n < m_basefields_cell.size(); n++)
+            {
+                m_basefields_cell[n]->MakeNewLevelFromScratch(lev, t_new[lev], grids[lev], dmap[lev]);
+            }
+            for (unsigned int n = 0; n < m_basefields.size(); n++)
+            {
+                m_basefields[n]->MakeNewLevelFromScratch(lev, t_new[lev], grids[lev], dmap[lev]);
+            }
         }
 
         
@@ -720,7 +750,8 @@ Integrator::Restart(const std::string dirname, bool a_nodal)
 
     }
 
-    SetFinestLevel(max_level);
+    // the levels in the restart file (was max_level, which left levels above the file's finest unallocated)
+    SetFinestLevel(finest_level);
 }
 
 void
@@ -1069,10 +1100,14 @@ Integrator::Evolve()
         int iteration = 1;
         TimeStepBegin(cur_time, step);
         if (integrate_variables_before_advance) IntegrateVariables(cur_time, step);
+        // [2026-10-06] the step just taken used THIS dt.  TimeStepComplete may change dt[0] for the next step
+        // (dynamictimestep), and the clock used to be advanced with that new value: the simulation time ran ahead of
+        // the integrated time by (current dt - initial dt), i.e. about one step, in every adaptive run.
+        const amrex::Real dt_step = dt[0];
         TimeStep(lev, cur_time, iteration);
         if (integrate_variables_after_advance) IntegrateVariables(cur_time, step);
         TimeStepComplete(cur_time, step);
-        cur_time += dt[0];
+        cur_time += dt_step;
 
         if (amrex::ParallelDescriptor::IOProcessor()) {
             std::cout << "STEP " << step + 1 << " ends."
