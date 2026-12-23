@@ -40,6 +40,7 @@ integration.rk.type = 3
 # tissue = phase 0 (eta = 1), gas = phase 1.  (species tissue|water + NSCBC drive is rejected: Hydro2.cpp Initialize,
 # "species.eos = mixture is not available with the NSCBC boundaries yet")
 elastic.on      = 1
+elastic.law     = 1          # [2026-12-23] neo-Hookean tissue law (required by the tissue models; the Favrie energy is not a tissue law)
 elastic.rhoref0 = 1060.0
 elastic.mu0 = 1800.0
 elastic.damage.on  = 1

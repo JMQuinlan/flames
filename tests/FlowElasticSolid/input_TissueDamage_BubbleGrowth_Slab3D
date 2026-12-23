@@ -39,6 +39,7 @@ integration.rk.type = 3
 
 # tissue = phase 0 (eta = 1), gas = phase 1
 elastic.on      = 1
+elastic.law     = 1          # [2026-12-23] neo-Hookean tissue law (required by the tissue models; the Favrie energy is not a tissue law)
 elastic.mu0     = 1800.0
 elastic.rhoref0 = 1060.0
 elastic.damage.on      = 1

@@ -10,8 +10,7 @@ r^3 - r0^3 = R^3 - R0^3):  S_el(R) = 2 int_R^inf (tau_rr - tau_tt)/r dr = 2 int_
 f(lam) = tau_rr - tau_tt for the deformation F = diag(lam^-2, lam, lam).  Laws:
   linear   : f = from the linearised (Yang & Church 2005) closed form S = -(4G/3)(1 - (R0/R)^3)
   neoHooke : f = G (lam^-4 - lam^2)                  -> closed form S = -(G/2)(5 - 4/lam_R - 1/lam_R^4) (Gaudron 2015)
-  favrie   : OUR CODE (Hydro2_Solid.H, Favrie, Gavrilyuk & Saurel 2009): W = mu/4 tr((Gt-I)^2), S = -mu dev(Gt^2 - Gt),
-             G = B^-1 = diag(lam^4, lam^-2, lam^-2)  ->  f = -mu (lam^8 - lam^4 - lam^-4 + lam^-2)
+  (the Favrie 2009 energy, elastic.law = 0, is not a tissue law and was removed from this bench on 2026-12-23)
   (QLKV / Zener are added once the paper equations are verified -- see models.py)
 Viscous (Kelvin-Voigt) part: S_v = -4 mu Rdot / R.
 Keller-Miksis:  (1 - Rd/c) R Rdd + 1.5 (1 - Rd/(3c)) Rd^2 = (1 + Rd/c)(pB - pinf(t))/rho + R/(rho c) dpB/dt,
@@ -24,8 +23,6 @@ from scipy.integrate import quad, solve_ivp
 def f_law(name, G):
     if name == "neoHooke":
         return lambda l: G * (l ** -4 - l ** 2)
-    if name == "favrie":
-        return lambda l: -G * (l ** 8 - l ** 4 - l ** -4 + l ** -2)
     if name == "linear":                      # linear elasticity in the small-strain field: tau_rr - tau_tt = -6 G e, e = lam - 1
         return lambda l: -6.0 * G * (l - 1.0)
     raise ValueError(name)

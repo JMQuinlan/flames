@@ -799,6 +799,15 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                 }
             }
         }
+        // [2026-12-23] TISSUE FEATURES NEED THE NEO-HOOKEAN LAW.  The per-species Kelvin-Voigt viscosity and the damage /
+        // tearing model exist only for soft tissue, and the Favrie 2009 energy (elastic.law = 0) is not a tissue law: its
+        // lambda^8 stiffening stops inertial cavitation and puts the tissue next to a bubble into tension (dissertation
+        // sec:solid_tissue, sec:val_tissue).  elastic.law = 0 stays the elastic solid for everything else (metals, etc.).
+        if (value.elastic.on && (value.elastic.visc_on || value.elastic.dmg_on) && value.elastic.law != 1)
+            Util::Abort(INFO, "elastic.visc.on / elastic.damage.on are tissue models and need elastic.law = 1 (neo-Hookean); "
+                              "the Favrie energy (law 0) is not valid for tissue");
+        if (value.elastic.on && value.elastic.dmg_on && value.elastic.dmg_visc >= 0.0 && !value.elastic.visc_on)
+            Util::Abort(INFO, "elastic.damage.visc needs elastic.visc.on = 1 (per-species viscosity)");
         if (value.elastic.on && value.elastic.comp_on)
         {
             if (!(value.elastic.mu[0] > 0.0) || value.elastic.mu[1] > 0.0)

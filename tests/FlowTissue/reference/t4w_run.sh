@@ -1,6 +1,6 @@
 #!/bin/bash
-# usage: t4w_run.sh BIN TAG NP LAW G RT0 [extra]  -- T4 with a WATER SHELL (species, same EOS/rho as tissue) to r = RT0
-BIN=$1; TAG=$2; NP=$3; LAW=$4; G=$5; RT=$6; shift 6
+# usage: t4w_run.sh BIN TAG NP G RT0 [extra]  -- T4 with a WATER SHELL (species, same EOS/rho as tissue) to r = RT0
+BIN=$1; TAG=$2; NP=$3; G=$4; RT=$5; shift 5; LAW=1   # [2026-12-23] neo-Hookean only (law 0 is not a tissue law)
 O=/home/ttryon/Desktop/flames/bin/opt_validation/tissue_nh1223/T4/$TAG; mkdir -p $O
 D=/home/ttryon/Desktop/flames/tests/FlowTissue/input_T4w_BubbleWaterShellTissue_Radial3D; cp $D $O/input; cd $O; t0=$(date +%s)
 mpirun --bind-to none --oversubscribe -np $NP $BIN $D plot_file=$O/plt \

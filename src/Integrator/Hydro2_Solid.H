@@ -65,7 +65,8 @@ public:
     //   Both reduce to Hooke, S = 2 mu dev(eps), at small strain (same wave speeds); for the spherical field around a
     //   bubble (hoop stretch l) law 0 gives tau_rr - tau_tt = -mu (l^8 - l^4 - l^-4 + l^-2), law 1 mu (l^-4 - l^2):
     //   at R/R0 = 1.5 law 0 gives a 10x larger wall stress and a 3.2x larger restoring pressure on the bubble, which
-    //   suppresses inertial cavitation in tissue (bin/ElasticTissue report).
+    //   suppresses inertial cavitation in tissue (bin/ElasticTissue report).  Law 0 is therefore NOT used for tissue: the
+    //   tissue models (elastic.visc.on, elastic.damage.on) abort unless elastic.law = 1 (Hydro2.cpp Parse).
     int          law = 0;
     // [2026-10-06] COMPACTION ENERGY AND GTN YIELD FUNCTION (elastic.compaction = 1, default 0 = bit-identical).
     // Favrie & Schmidmayer, CMAME 455 (2026) 118880, Secs. 2 - 3, for ONE solid phase (phase 0, eta = alpha_s) and
@@ -468,7 +469,7 @@ public:
             pp_query_default("elastic.damage.energy", value.dmg_energy, 0);     // 0 = released W -> internal energy (conservative); 1 = removed from rho E
             pp_query_default("elastic.damage.verbose", value.dmg_verbose, 1);   // 1 = report failures and released energy each step that has any
             pp_query_default("elastic.damage.visc", value.dmg_visc, -1.0);      // [2026-12-23] viscosity of failed material [Pa s]; < 0 = keep the intact viscosity
-            if (value.dmg_visc >= 0.0 && !value.visc_on) Util::Abort(INFO, "elastic.damage.visc needs elastic.visc.on = 1 (per-species viscosity)");
+            // (the check that elastic.damage.visc needs elastic.visc.on is in Hydro2.cpp, after elastic.visc.on is read)
         }
         // cobasis BC: zero-gradient on physical boundaries, periodic where the domain is
         // (BC::Constant does not look at the geometry, so say so explicitly)

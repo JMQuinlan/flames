@@ -4,7 +4,7 @@
   python3 tissue_figs.py <validation_root> <out_dir>
     <validation_root>/T1a/NH_muscl2_N{32,64,128}, NH_weno5_N64, NH_muscl2_N64_mu01   standing shear wave
     <validation_root>/T1c/NH_G{0,1e4,5e4,2.1e5}                                       small-amplitude ringing
-    <validation_root>/T4/{G0,law1_G*,law0_G*}                                         large-amplitude growth
+    <validation_root>/T4/{G0,law1_G*}                                         large-amplitude growth
     <validation_root>/T4/dmg_law1_G1e4_eps*                                           damage front
 Conventions: reference = solid black line, Numerical = thin red line with open circles; Title Case axis labels.
 """
@@ -71,8 +71,7 @@ def _series(root, sub, tag):
     d = os.path.join(root, sub, tag)
     if not os.path.isdir(d) or not glob.glob(os.path.join(d, "plt", "*cell")): return None
     T = t4.series(d) if sub == "T4" else t1c.radius_series(d)
-    jump = np.where(np.abs(np.diff(T[:, 1])) > 0.1 * t4.R0)[0]     # Favrie law: tension-cavitated trace gas -> cut there
-    return T[:jump[0] + 1] if len(jump) else T
+    return T
 
 
 NUM3 = dict(color="#F1948A", lw=0.9, marker="^", mfc="none", ms=4.5, mew=0.9)
@@ -103,14 +102,13 @@ def fig_ring(root, out):
 def fig_large(root, out):
     fig, axs = plt.subplots(1, 2, figsize=(13.0, 5.4))
     ax = axs[0]
-    ok = _km(1e4, "neoHooke", 2.5e-6); of = _km(1e4, "favrie", 2.5e-6); o0 = _km(0.0, "none", 2.5e-6)
-    ax.plot(ok["t"] * 1e6, ok["R"] / t4.R0, label="Keller--Miksis, Neo-Hookean", **EX)
-    ax.plot(of["t"] * 1e6, of["R"] / t4.R0, label="Keller--Miksis, Favrie (2009)", **EX2)
-    ax.plot(o0["t"] * 1e6, o0["R"] / t4.R0, color="0.55", lw=1.2, ls=":", label="Keller--Miksis, G = 0")
-    for tag, sty, nm in (("law1_G1e4_weno5", NUM, "Numerical, Neo-Hookean"), ("law0_G1e4_weno5", NUM2, "Numerical, Favrie (2009)")):
+    ok = _km(1e4, "neoHooke", 2.5e-6); o0 = _km(0.0, "none", 2.5e-6)
+    ax.plot(ok["t"] * 1e6, ok["R"] / t4.R0, label="Exact (Keller--Miksis), G = 10 kPa", **EX)
+    ax.plot(o0["t"] * 1e6, o0["R"] / t4.R0, color="0.55", lw=1.2, ls=":", label="Exact (Keller--Miksis), G = 0")
+    for tag, sty, nm in (("law1_G1e4_weno5", NUM, "Numerical, G = 10 kPa"), ("G0", NUM2, "Numerical, G = 0 (MUSCL2)")):
         T = _series(root, "T4", tag)
         if T is not None: ax.plot(T[:, 0] * 1e6, T[:, 1] / t4.R0, markevery=every(len(T)), label=nm, **sty)
-    ax.set_title("Bubble Growth, G = 10 kPa, WENO5"); ax.set_xlabel(r"Time $t$ [$\mu$s]"); ax.set_ylabel(r"Bubble Radius $R/R_0$")
+    ax.set_title("Bubble Growth in Neo-Hookean Tissue, WENO5"); ax.set_xlabel(r"Time $t$ [$\mu$s]"); ax.set_ylabel(r"Bubble Radius $R/R_0$")
     ax.grid(True, alpha=0.3); ax.legend(loc="lower right", fontsize=10.5)
     ax = axs[1]
     for tag, sty, nm, tmax in (("law1_G1e4_weno5", NUM, r"WENO5, $R_0/\Delta x$ = 10", 2.5e-6),

@@ -1,7 +1,7 @@
 #!/bin/bash
-# usage: t4_run.sh BIN TAG NP LAW G PB NX [extra...] -- large-amplitude bubble release in tissue (3D radial slab, 1D spherical)
+# usage: t4_run.sh BIN TAG NP G PB NX [extra...] -- large-amplitude bubble release in tissue (3D radial slab, 1D spherical)
 # R0 10 um, released from rest at p_b = PB, tissue rho 1060 c 1580, no viscosity; x in [0, NX um] dx 1 um, rigid wall at xhi
-BIN=$1; TAG=$2; NP=$3; LAW=$4; G=$5; PB=$6; NX=$7; shift 7
+BIN=$1; TAG=$2; NP=$3; G=$4; PB=$5; NX=$6; shift 6; LAW=1   # [2026-12-23] neo-Hookean only (law 0 is not a tissue law)
 O=/home/ttryon/Desktop/flames/bin/opt_validation/tissue_nh1223/T4/$TAG; mkdir -p $O
 D=/home/ttryon/Desktop/flames/tests/FlowTissue/input_T1c_BubbleTissue_Radial3D; cp $D $O/input; cd $O; t0=$(date +%s)
 mpirun --bind-to none --oversubscribe -np $NP $BIN $D plot_file=$O/plt \

@@ -18,6 +18,7 @@ integration.type    = RungeKutta
 integration.rk.type = 3
 
 elastic.on      = 1
+elastic.law     = 1          # [2026-12-23] neo-Hookean tissue law (required by the tissue models; the Favrie energy is not a tissue law)
 elastic.mu0     = 5.0e3      # tissue shear modulus G [Pa]
 elastic.rhoref0 = 1060.0
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""[2026-12-23] T4: large-amplitude bubble release in neo-Hookean / Favrie tissue (3D radial slab) vs Keller-Miksis
+"""[2026-12-23] T4: large-amplitude bubble release in neo-Hookean tissue (3D radial slab) vs Keller-Miksis
 with the SAME constitutive law's exact elastic stress integral (bench/rp_tissue.py), and T5: damage-front extent vs
 the incompressible kinematics of Mancia et al. 2019 (Eq. 11): r0_D^3 = (Rmax^3 - R0^3) / (exp(1.5 eps_u) - 1).
 usage: t4_check.py <run_dir> ... [--csv out.csv] [--npz out.npz]"""
@@ -40,7 +40,8 @@ if __name__ == "__main__":
         law, G, PB, eps = params(d); tag = os.path.basename(d)
         T = series(d, want_dmg=eps is not None)
         t, R = T[:, 0], T[:, 1]
-        name = "neoHooke" if law == 1 else "favrie"
+        if law != 1: sys.exit(f"{d}: elastic.law = {law}; tissue runs use the neo-Hookean law (elastic.law = 1) only")
+        name = "neoHooke"
         o = rp.run(R0=R0, f=1e6, pa=0.0, ncyc=0, medium=dict(G=G, mu=0.0), law=name if G > 0 else "none", kappa=KAP, p0=P0,
                    sigma=0.0, pv=0.0, rho=RHO, c=C, pb0=PB, tend=t[-1], nout=2000)
         Rk = np.interp(t, o["t"], o["R"])
@@ -48,13 +49,7 @@ if __name__ == "__main__":
         r = dict(run=tag, law=law, G=G, PB=PB, Rmax_num=R[i] / R0, Rmax_KM=o["R"][ik] / R0,
                  Rmax_err_pct=100 * (R[i] / o["R"][ik] - 1), tmax_num_us=t[i] * 1e6, tmax_KM_us=o["t"][ik] * 1e6,
                  L2_pct=100 * np.sqrt(np.mean((R - Rk) ** 2)) / np.sqrt(np.mean(Rk ** 2)))
-        # the other law's KM for contrast
-        if G > 0:
-            oo = rp.run(R0=R0, f=1e6, pa=0.0, ncyc=0, medium=dict(G=G, mu=0.0), law="favrie" if law == 1 else "neoHooke", kappa=KAP,
-                        p0=P0, sigma=0.0, pv=0.0, rho=RHO, c=C, pb0=PB, tend=t[-1], nout=2000)
-            r["Rmax_KM_otherlaw"] = oo["R"].max() / R0
-        else:
-            oo = None
+        oo = None
         if eps is not None:
             rD = T[:, 2]; Rm = R[i]
             r0D_num = np.cbrt(np.maximum(rD[-1] ** 3 - R[-1] ** 3 + R0 ** 3, 0.0))
