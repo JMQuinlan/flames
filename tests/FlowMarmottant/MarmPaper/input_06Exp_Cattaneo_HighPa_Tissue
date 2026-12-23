@@ -6,7 +6,9 @@
 #   NOT in the paper (assumed): gel density and sound speed = water's (PEG hydrogel is mostly water; same stiffened
 #   gas, so the NSCBC drive sees one EOS), gel viscosity at MHz = water's 0.954 mPa s.
 # Model: water and gel are SPECIES of the liquid phase (species.eos = mixture, identical EOS constants);
-#   the gel species carries the shear modulus (elastic.species.mu, Favrie-Gavrilyuk-Saurel cobasis, hllc_elastic),
+#   the gel species carries the shear modulus (elastic.species.mu, Favrie-Gavrilyuk-Saurel cobasis, hllc_elastic) with the
+#   NEO-HOOKEAN tissue law (elastic.law = 1, 2026-12-23; dissertation sec:solid_tissue: the default Favrie energy is far
+#   too stiff at the O(1) strains next to a cavitating bubble),
 #   per-species Kelvin-Voigt viscosity elastic.visc (water cells stay fluid for the Riemann shear coupling).
 #   Gel surface at z = 3.55 um (where the rigid wall was: same 0.60 um water film to the bubble), tanh profile of width
 #   epsilon.  The box is extended 8 base cells (14.75 um of gel) above it; the gel is acoustically water, so the
@@ -15,7 +17,7 @@
 #   Hilgenfeldt 2003).
 # Tearing (D1 strain-threshold damage) is OFF: the paper gives no failure strain for its PEG.  To test it, uncomment
 #   the elastic.damage block below and set a failure strain (e.g. 0.38, liver, Mancia et al. 2019).
-# CHECK FIRST: the elastic solid has been unit-tested single-level only (T1/T2/D1); this deck runs it with AMR
+# CHECK FIRST: the elastic solid has been unit-tested single-level only (T1/T2/D1, T4/T5 2026-12-23); this deck runs it with AMR
 #   (max_level 4) -- run the short gate (stop_time 2e-7) and look at the cobasis/stress fields near the bubble.
 #
 # ===== 06Exp HighPa: Cattaneo et al. (Nat. Phys. 2025) EXPERIMENTAL CONFIGURATION, full 3D bubble under a rigid substrate
@@ -69,7 +71,7 @@ amr.thermo.plot_dt = 1.000000e-09    # thermo.dat: gas_volume (R_vol), gas_press
 plot_minimal       = 1
 
 ### MESH ###
-amr.max_grid_size  = 8    # 2026-11-14: was 16 (measured with blocking_factor 8, 8 ranks: 25 -> 103 finest boxes, 1.7x faster); allows 64 tasks
+amr.max_grid_size  = 32   # 2026-12-18: was 8 -- memory: with nghost 4 a box allocates (n+8)^3 for n^3 cells, 8x at 8, 2x at 32 (~4x less field memory; 51157 was killed, likely out of RAM). 2026-11-14 had 16 -> 8 for speed (8 ranks: 25 -> 103 finest boxes, 1.7x faster)
 amr.blocking_factor = 8    # 2026-11-14: was 16 (measured: finest cells 110592 -> 52736, 1.5x faster; 4 gives no further gain)
 amr.regrid_int     = 10
 amr.grid_eff       = 0.8
@@ -245,7 +247,7 @@ gradu_refinement_criterion = 1.0e+10
 ### NUMERICS ###
 cutoff = 1.0e-4
 # Riemann_Solver.type: see the SOFT SUBSTRATE block
-Limiter.type        = muscl2
+Limiter.type        = weno5     # [2026-12-23] tissue decks: WENO5 (MUSCL2 over-damps the elastic gel; sec:val_tissue)
 # THINC qq (second round; uncomment these three lines and comment out Limiter.type above):
 # Limiter.type       = thinc
 # Limiter.thinc.thinc_base = muscl2
@@ -299,6 +301,7 @@ elastic.on         = 1
 elastic.mu0        = 1.7667e+02       # gel shear modulus G = E/3, E = 0.53 kPa (Cattaneo 2025 Methods)
 elastic.rhoref0    = 997.8
 elastic.species.mu = 0.0 1.7667e+02   # water, gel
+elastic.law        = 1              # [2026-12-23] neo-Hookean Kelvin-Voigt tissue (S = mu dev(Gt^-1)); 0 = Favrie 2009 energy
 elastic.visc.on    = 1
 elastic.visc.mu    = 9.54e-04 9.54e-04   # water (paper); gel = water (assumed, no MHz value for PEG)
 
@@ -321,3 +324,4 @@ sonopor.log_int   = 1
 # --- D1 tearing (off: no PEG failure strain in the paper) ---
 # elastic.damage.on = 1
 # elastic.damage.species.strain = 0.0 0.38      # water never fails; gel ultimate Hencky von Mises strain
+# elastic.damage.visc = 9.54e-04                # [2026-12-23] torn gel takes the water viscosity (Movahed 2016)

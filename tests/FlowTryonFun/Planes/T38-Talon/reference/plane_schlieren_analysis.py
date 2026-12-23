@@ -37,7 +37,7 @@
 #  slice_frb, find_plotfiles and write_gif are what the ShockDroplet, Marmottant
 #  and DrivenBubble scripts each re-implement today.
 # ---------------------------------------------------------------------------
-#  EXPERIMENT COMPARISON (Images/Comparison/T38_BOS_Comparison.png):
+#  EXPERIMENT COMPARISON (Images/Comparison/T38_BOS_Comparison.png/.eps):
 #  the numerical solution rendered like the background-oriented schlieren (BOS)
 #  photograph reference/T38C_BOS_NASA.jpg (NASA; Wikipedia/Wikimedia file
 #  "Shockwave pattern around a T-38C observed with Background-Oriented Schlieren
@@ -56,7 +56,8 @@
 #  Usage (from this reference folder):
 #      python3 plane_schlieren_analysis.py
 #      OUT_DIR=/mmfs1/.../output_Ma1.1_Wide python3 plane_schlieren_analysis.py
-#      BOS_ONLY=1 python3 plane_schlieren_analysis.py     # just the comparison figure
+#      python3 plane_schlieren_analysis.py --comparison   # just the comparison figure (no slices)
+#      BOS_ONLY=1 python3 plane_schlieren_analysis.py     # same, via the environment
 #      BOS_EXP_SIDE=left  ...                              # experiment on the left half
 # ============================================================================
 
@@ -150,7 +151,7 @@ LOG_DECADES_FLOOR    = 1.0e-4
 BOS_PHOTO      = os.path.join(_HERE, "T38C_BOS_NASA.jpg")
 BOS_EXP_SIDE   = os.environ.get("BOS_EXP_SIDE", "right")   # experiment half of the split image; the model takes the other
 BOS_AHEAD, BOS_BEHIND, BOS_HALF_WIDTH = 8.0, 26.0, 20.0    # split-image window in the aircraft frame [m]
-BOS_ONLY       = int(os.environ.get("BOS_ONLY", 0))
+BOS_ONLY       = int(os.environ.get("BOS_ONLY", 0)) or int("--comparison" in sys.argv[1:])   # --comparison = BOS_ONLY=1
 BOS_LEVEL      = (int(os.environ["BOS_LEVEL"]) if "BOS_LEVEL" in os.environ else None)   # AMR level of the projection
 BOS_DX         = 0.25      # None level -> the coarsest level with dx <= BOS_DX [m] (0.25 m = shock level of the new deck)
 # Aircraft in the photo (full-resolution pixel coords): nose and tail of the model's centreline
@@ -739,6 +740,9 @@ def make_bos_comparison(ds):
     xf, yf = pr["xf"], pr["yf"]
     sol = map_coordinates(pr["solid_f"].astype(float), [(X - xf[0]) / (xf[1] - xf[0]), (Y - yf[0]) / (yf[1] - yf[0])],
                           order=1, mode="constant", cval=0.0) > 0.5
+    mh = in_dom & ((Wg < 0) == (BOS_EXP_SIDE == "right"))
+    print(f"      model half: t = {float(ds.current_time):.4g} s, max|dP/dx| = {np.abs(g[mh]).max() if mh.any() else 0:.3g}, "
+          f"airframe px = {int(sol[mh].sum())}, max|dP/dx| whole grid = {np.abs(pr['dPdx']).max():.3g}")
     # grey scale from the photo: background = histogram mode, extremes = percentiles
     hist, edges = np.histogram(photo, bins=256, range=(0, 1))
     bg = float(0.5 * (edges[np.argmax(hist)] + edges[np.argmax(hist) + 1]))
@@ -778,7 +782,7 @@ def make_bos_comparison(ds):
     fig.tight_layout()
     od = os.path.join(IMG_ROOT, "Comparison"); os.makedirs(od, exist_ok=True)
     out = os.path.join(od, "T38_BOS_Comparison")
-    fig.savefig(out + ".png", dpi=DPI); fig.savefig(out + ".pdf"); plt.close(fig)
+    fig.savefig(out + ".png", dpi=DPI); fig.savefig(out + ".eps"); plt.close(fig)
     print(f"      wrote {out}.png  (AMR level {pr['level']}, silhouette level {pr['level_f']}, {m_per_px:.4f} m/px, "
           f"photo background grey {bg:.3f}; model half {100 * in_dom[left == left_is_model].mean():.0f}% inside the domain, "
           f"photo half {100 * in_photo[left != left_is_model].mean():.0f}% inside the photo)")

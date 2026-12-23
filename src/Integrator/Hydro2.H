@@ -438,7 +438,10 @@ protected:
     // CHEMISTRY on the species (default off; chem.on).  Native one-step Arrhenius backend.  See Hydro2_Chem.H.
     Chem chem;
     void ReactChemistry(int lev, Set::Scalar dt);
-    void ApplySponge(int lev, Set::Scalar dt);   // [2026-12-17] sponge.* absorbing layer (default off)
+    void ApplySponge(int lev, Set::Scalar dt);
+    void ApplySliverFix(int lev);                // [2026-12-22] cutsolid.sliver_fix (default off)
+    void ApplySpeciesClip(int lev);              // [2026-12-22] species.clip (default off)
+    int species_clip = 0;   // [2026-12-17] sponge.* absorbing layer (default off)
     // ENERGETIC MATERIAL (default off; energetic.on): reactant of phase 0 -> products of phase 1.  See Hydro2_Energetic.H.
     Energetic energetic;
     void ReactEnergetic(int lev, Set::Scalar dt);
@@ -527,6 +530,15 @@ protected:
     int nscbc_patch_on[6] = {0, 0, 0, 0, 0, 0};
     int ghost_rho_consistent = 1;   // [2026-12-19] FillGhost4BC STEP 7: KE from the true density (see Parse)
     Set::Scalar nscbc_patch_lo[6][3] = {}, nscbc_patch_hi[6][3] = {}, nscbc_patch_mdot[6] = {};
+    // [2026-12-22] nscbc.<face>.patch.radius (default -1 = off: the box alone) and patch.center (AMREX_SPACEDIM
+    // values): a CIRCULAR injector -- the boundary-cell centre must also lie within radius of center, measured in the
+    // face plane (the face-normal coordinate is ignored).  For a round chamber (3-D rocket, quarter domain).
+    Set::Scalar nscbc_patch_R[6] = {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0}, nscbc_patch_c[6][3] = {};
+    // [2026-12-20] nscbc.<face>.patch.T (default -1 = off, zero-gradient as above): INJECTION TEMPERATURE.  The ghost's
+    // phase densities are scaled by T_boundary/patch.T at the boundary cell's pressure (ideal gas, eos p0 = 0: the
+    // internal energy per volume p/(gamma-1) is unchanged), so a chamber flame next to the injector cannot make the
+    // injector re-inject its own hot products.  Species are set by species.bc (expression, e.g. Fuel over the patch).
+    Set::Scalar nscbc_patch_T[6] = {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
     // [2026-12-17] sponge.* ABSORBING LAYER (default off): within sponge.width of each face listed in sponge.faces the
     // state is relaxed, operator-split after the hyperbolic step, toward a quiescent reference (sponge.p, sponge.T,
     // sponge.u): U <- U_ref + (U - U_ref) exp(-sigma dt), sigma = sponge.strength ((W - d)/W)^sponge.power (d = distance
@@ -537,6 +549,16 @@ protected:
     struct {
         int on = 0; Set::Scalar width = 0.0, strength = 0.0, power = 2.0, p = 0.0, T = 0.0, u[3] = {0, 0, 0};
         int face[6] = {0, 0, 0, 0, 0, 0};
+        // [2026-12-21] sponge.<face>.relax_u (default 1 = relax momentum, bit-identical).  0: that face's layer relaxes
+        // p, T (and composition) but keeps the VELOCITY, so it no longer brakes outflow (a jet's start-up vortex can
+        // leave through a sponged outflow face instead of piling up against it).  [2026-12-22] 2: relax the momentum
+        // only where the face-normal velocity points INTO the domain (entrainment inflow is damped, outflow is not;
+        // relax_u = 0 let inflow at the right face run away: eng_SI crash at t = 5.74 ms).
+        int relax_u[6] = {1, 1, 1, 1, 1, 1}; int any_norelax = 0;
+        // [2026-12-22] sponge.<face>.relax_Y (default 1 = relax the composition toward sponge.Y0/Y1, bit-identical).
+        // 0: that face's layer leaves the species alone (outflow face: the plume composition just leaves; relaxing it
+        // to Air in the layer the plume crosses gave a speckled Y_Product ~ 0.5 band in eng_SI).
+        int relax_Y[6] = {1, 1, 1, 1, 1, 1}; int any_noY = 0;
         std::vector<Set::Scalar> Y0, Y1;
         // [2026-12-18] optional transverse extent of each face's layer, sponge.<face>.lo / .hi (coordinates, the
         // face-normal entry is ignored; default: the whole face).  Outside [lo, hi] the layer tapers to zero over one

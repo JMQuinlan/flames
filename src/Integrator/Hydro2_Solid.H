@@ -56,7 +56,17 @@ public:
     //     1/rho0 = sum v_i / sum m_i,   mu = sum mu_i v_i / sum v_i,   sigma_y, K_y likewise
     // so that  mu m/rho0 = sum mu_i m_i/rho_ref,i  (the prefactor of the stress) is exact.  Mat is that set of
     // constants for one cell; with no solid species it is the per-phase input and the code is unchanged.
-    struct Mat { Set::Scalar mu[2], rho0[2], sigma_y[2], Ky[2], chi[2], gtn[2], deps[2], dlam[2]; };
+    struct Mat { Set::Scalar mu[2], rho0[2], sigma_y[2], Ky[2], chi[2], gtn[2], deps[2], dlam[2]; int law = 0; };
+    // [2026-12-23] ELASTIC LAW (elastic.law, default 0 = bit-identical):
+    //   0 = Favrie, Gavrilyuk & Saurel 2009 energy  e^e = mu/(4 rho0) tr((Gt - I)^2),  S = -mu (m/rho0) dev(Gt^2 - Gt)
+    //   1 = NEO-HOOKEAN in the same cobasis framework (Shams, Bidi & Gavaises 2024, Eqs. 10, 13; Mancia et al. 2019 for the
+    //       bubble form):  Bbar = Gt^-1 (isochoric left Cauchy-Green tensor, det Gt = 1 -> Gt^-1 = adj Gt),
+    //       e^e = mu/(2 rho0) (tr Bbar - 3),  S = mu (m/rho0) dev(Bbar).
+    //   Both reduce to Hooke, S = 2 mu dev(eps), at small strain (same wave speeds); for the spherical field around a
+    //   bubble (hoop stretch l) law 0 gives tau_rr - tau_tt = -mu (l^8 - l^4 - l^-4 + l^-2), law 1 mu (l^-4 - l^2):
+    //   at R/R0 = 1.5 law 0 gives a 10x larger wall stress and a 3.2x larger restoring pressure on the bubble, which
+    //   suppresses inertial cavitation in tissue (bin/ElasticTissue report).
+    int          law = 0;
     // [2026-10-06] COMPACTION ENERGY AND GTN YIELD FUNCTION (elastic.compaction = 1, default 0 = bit-identical).
     // Favrie & Schmidmayer, CMAME 455 (2026) 118880, Secs. 2 - 3, for ONE solid phase (phase 0, eta = alpha_s) and
     // a fluid (phase 1) in its pores.  The paper's configuration variable lambda^e enters only through
@@ -142,6 +152,10 @@ public:
     //     (total energy conserved; damage.energy = 1 instead removes it as fracture work).
     int          dmg_on = 0, dmg_energy = 0, dmg_verbose = 1;
     Set::Scalar  dmg_eps[2] = {0.0, 0.0}, dmg_lam[2] = {0.0, 0.0}, dmg_rate = 0.0;
+    // [2026-12-23] elastic.damage.visc (Pa s, default -1 = off, bit-identical): viscosity of FAILED material.  With
+    // elastic.visc.on the species-weighted phase viscosity becomes (1 - d) mu_ph + d mu_fail, so a torn region is
+    // a liquid in both its elasticity (G -> 0) and its viscosity (Movahed et al. 2016: failed tissue = fluid).
+    Set::Scalar  dmg_visc = -1.0;
     Set::Scalar  sp_deps[SPMAX] = {}, sp_dlam[SPMAX] = {};
     Set::Field<Set::Scalar> damage_mf;        // plot: d, eps_eq, lambda_max
     Set::Scalar  dmg_released = 0.0;          // cumulative released elastic energy [J (2D: J/m)]
@@ -211,6 +225,7 @@ public:
     {
         Mat M;
         for (int p = 0; p < 2; ++p) { M.mu[p] = mu[p]; M.rho0[p] = rho0[p]; M.sigma_y[p] = sigma_y[p]; M.Ky[p] = Ky[p]; M.chi[p] = chi[p]; M.gtn[p] = gtn[p]; M.deps[p] = dmg_eps[p]; M.dlam[p] = dmg_lam[p]; }
+        M.law = law;
         return M;
     }
     // ... of one cell: the phase that carries solid species gets the reference-volume weighted constants
@@ -351,6 +366,25 @@ public:
         for (int a = 0; a < 3; ++a)
             for (int c = 0; c < 3; ++c)
                 Gt2[a][c] = Gt[a][0] * Gt[0][c] + Gt[a][1] * Gt[1][c] + Gt[a][2] * Gt[2][c];
+        if (M.law == 1)      // [2026-12-23] neo-Hookean: Bbar = Gt^-1 = adj(Gt) (det Gt = 1)
+        {
+            Set::Scalar Bb[3][3];
+            Bb[0][0] = Gt[1][1] * Gt[2][2] - Gt[1][2] * Gt[2][1];
+            Bb[0][1] = Gt[0][2] * Gt[2][1] - Gt[0][1] * Gt[2][2];
+            Bb[0][2] = Gt[0][1] * Gt[1][2] - Gt[0][2] * Gt[1][1];
+            Bb[1][0] = Gt[1][2] * Gt[2][0] - Gt[1][0] * Gt[2][2];
+            Bb[1][1] = Gt[0][0] * Gt[2][2] - Gt[0][2] * Gt[2][0];
+            Bb[1][2] = Gt[0][2] * Gt[1][0] - Gt[0][0] * Gt[1][2];
+            Bb[2][0] = Gt[1][0] * Gt[2][1] - Gt[1][1] * Gt[2][0];
+            Bb[2][1] = Gt[0][1] * Gt[2][0] - Gt[0][0] * Gt[2][1];
+            Bb[2][2] = Gt[0][0] * Gt[1][1] - Gt[0][1] * Gt[1][0];
+            const Set::Scalar I1 = Bb[0][0] + Bb[1][1] + Bb[2][2];
+            for (int a = 0; a < 3; ++a)
+                for (int c = 0; c < 3; ++c)
+                    S[a][c] = pre * (Bb[a][c] - ((a == c) ? I1 / 3.0 : 0.0));
+            W = 0.5 * pre * (I1 - 3.0);
+            return;
+        }
         const Set::Scalar J1 = Gt[0][0] + Gt[1][1] + Gt[2][2];
         const Set::Scalar J2 = Gt2[0][0] + Gt2[1][1] + Gt2[2][2];
         for (int a = 0; a < 3; ++a)
@@ -376,6 +410,9 @@ public:
         // hllc_elastic Riemann solver.  Not combined with the embedded rigid solid (solid.*) and
         // single-level only so far.
         pp_query_default("elastic.on", value.on, 0);
+        pp_query_default("elastic.law", value.law, 0);   // [2026-12-23] 0 = Favrie 2009 energy (default), 1 = neo-Hookean
+        if (value.law < 0 || value.law > 1) Util::Abort(INFO, "elastic.law must be 0 (Favrie 2009) or 1 (neo-Hookean)");
+        if (value.law == 1) Util::Message(INFO, "elastic.law = 1: neo-Hookean deviatoric stress mu (m/rho0) dev(Gt^-1)");
         if (!value.on) return;
         pp_query_default("elastic.mu0", value.mu[0], 0.0);        // shear modulus of phase 0 (eta = 1); 0 = fluid
         pp_query_default("elastic.mu1", value.mu[1], 0.0);        // shear modulus of phase 1 (eta = 0); 0 = fluid
@@ -430,6 +467,8 @@ public:
             pp_query_default("elastic.damage.rate", value.dmg_rate, 0.0);       // softening rate [1/s] once the threshold is exceeded; 0 = sharp (d -> 1 at once)
             pp_query_default("elastic.damage.energy", value.dmg_energy, 0);     // 0 = released W -> internal energy (conservative); 1 = removed from rho E
             pp_query_default("elastic.damage.verbose", value.dmg_verbose, 1);   // 1 = report failures and released energy each step that has any
+            pp_query_default("elastic.damage.visc", value.dmg_visc, -1.0);      // [2026-12-23] viscosity of failed material [Pa s]; < 0 = keep the intact viscosity
+            if (value.dmg_visc >= 0.0 && !value.visc_on) Util::Abort(INFO, "elastic.damage.visc needs elastic.visc.on = 1 (per-species viscosity)");
         }
         // cobasis BC: zero-gradient on physical boundaries, periodic where the domain is
         // (BC::Constant does not look at the geometry, so say so explicitly)

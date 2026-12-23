@@ -521,6 +521,33 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
             pp_query_default("cutsolid.full_steps", value.cutsolid.full_steps, 2);
             pp_query_default("cutsolid.balance", value.cutsolid.balance, 1);    // cost-weighted box distribution
             pp_query_default("cutsolid.verbose", value.cutsolid.verbose, 1);
+            // [2026-12-20] cutsolid.wall_fix (default 0 = off, bit-identical).  The slip ghost is the fluid cell
+            // reflected about the TRUE surface normal, so the wall-face Riemann flux carries mass THROUGH the
+            // staircase faces (riser faces: solid -> fluid inflow).  The species row upwinded that face flux
+            // from the SOLID cell, whose partial densities are never reset (their RHS was not zeroed with the
+            // other solid rows): a drifting, then all-negative composition that max(.,0) clipped to zero, so
+            // Species::FaceFluxes gave the whole inflow to species 0 (rocket deck: pure Fuel into the burnt
+            // wall cells, Q released there every step -> T 3725, rho 1e-4).  1 = (a) a wall face takes the
+            // mass fractions of its FLUID cell (the ghost is that cell's mirror), first order; (b) the solid
+            // cells' species RHS is zeroed with their other rows; (c) with solid.wall_redistribute = 1 the
+            // mass handed back to a fluid cell carries that cell's own mass fractions.
+            // 2 = 1 + solid.wall_redistribute = 1 (mass/energy that crosses the staircase faces returned; recommended).
+            pp_query_default("cutsolid.wall_fix", value.cutsolid.wall_fix, 0);
+            // [2026-12-22] cutsolid.sliver_fix (default 0 = off, bit-identical).  A cut cell with phi just above 0.5 (a
+            // sliver: e.g. the flat lip face of a nozzle whose exit plane falls on a cell centre, phi = 0.5 exactly) can be
+            // drained to the density floor by an eddy (eng_SI5: rho 9e-6 kg/m^3, T 3e7 K at the lip, dt / 40).  1: after
+            // each step, a fluid cell with phi < cutsolid.sliver_phi (0.55) whose density is below cutsolid.sliver_frac
+            // (0.05) x the mean of its neighbours with phi >= 0.6 gets their mean state (all conserved variables: tiny,
+            // non-conservative repair of a near-empty cell).
+            pp_query_default("cutsolid.sliver_fix", value.cutsolid.sliver_fix, 0);
+            // [2026-12-22] species.clip (default 0 = off, bit-identical): after each step clip every partial density
+            // to [0, phase mass] and rescale the phase's species to sum to the phase mass (guards against the
+            // right-face-sponge species blow-up that reached NaN in eng_SI6/7 at t = 12.85 ms).
+            pp_query_default("species.clip", value.species_clip, 0);
+            pp_query_default("cutsolid.sliver_phi", value.cutsolid.sliver_phi, 0.55);
+            pp_query_default("cutsolid.sliver_frac", value.cutsolid.sliver_frac, 0.05);
+            if (value.cutsolid.sliver_fix) Util::Message(INFO, "cutsolid.sliver_fix: refill drained cut cells with phi < ", value.cutsolid.sliver_phi);
+            if (value.cutsolid.wall_fix < 0 || value.cutsolid.wall_fix > 2) Util::Abort(INFO, "cutsolid.wall_fix must be 0, 1 or 2");
             if (!pp.contains("cutsolid.phi.ic.type") && !pp.contains("solid.phi.ic.type"))
                 Util::Abort(INFO, "cutsolid.on = 1 needs the geometry: cutsolid.phi.ic (or solid.phi.ic), phi = 1 fluid, 0 solid");
             if (value.cutsolid.full_steps < 2)
@@ -553,6 +580,9 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         // pressure and suction sides (trailing-edge "blowing"): Euler NACA 0008 a4 Cl
         // 1.16 (v4) / -0.26 (v7) / -0.34 (v8) vs 0.22 (v8b, off) at 2 c/U.
         pp_query_default("solid.wall_redistribute", value.embedded.wall_redistribute, 0);
+        // [2026-12-20] cutsolid.wall_fix = 2: also return the mass/energy that crosses the staircase faces
+        // (solid.wall_redistribute = 1).  Closed wavy-wall test: fluid mass lost 4.8 % in 100 time units without it, 1e-16 with.
+        if (value.cutsolid.on && value.cutsolid.wall_fix >= 2) value.embedded.wall_redistribute = 1;
         // [2026-09-29] wall_normal: a fluid|solid face whose solid is <= this many cells
         // thick along the face axis (a plate: sharp trailing edges, wedge tips) uses the
         // face normal -- the smoothed normal is unreliable there.  0 = never.
@@ -1582,6 +1612,12 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                 for (int d = 0; d < (int)lo.size(); ++d) value.sponge.blo[q][d] = lo[d];
                 for (int d = 0; d < (int)hi.size(); ++d) value.sponge.bhi[q][d] = hi[d];
                 if (!lo.empty() || !hi.empty()) Util::Message(INFO, "sponge on ", fn[q], " limited to a transverse box");
+                pp_query_default((std::string("sponge.") + fn[q] + ".relax_u").c_str(), value.sponge.relax_u[q], 1);   // [2026-12-21]
+                pp_query_default((std::string("sponge.") + fn[q] + ".relax_Y").c_str(), value.sponge.relax_Y[q], 1);   // [2026-12-22]
+                if (value.sponge.face[q] && !value.sponge.relax_Y[q])
+                { value.sponge.any_noY = 1; Util::Message(INFO, "sponge on ", fn[q], ": composition not relaxed (relax_Y = 0)"); }
+                if (value.sponge.face[q] && value.sponge.relax_u[q] != 1)
+                { value.sponge.any_norelax = 1; Util::Message(INFO, "sponge on ", fn[q], value.sponge.relax_u[q] == 2 ? ": velocity relaxed only for INFLOW (relax_u = 2)" : ": p/T only, velocity kept (relax_u = 0)"); }
             }
             pp.queryarr("sponge.Y0", value.sponge.Y0);
             pp.queryarr("sponge.Y1", value.sponge.Y1);
@@ -1626,10 +1662,24 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
                             Util::Abort(INFO, pre, ".lo / .hi need AMREX_SPACEDIM values");
                         for (int d = 0; d < AMREX_SPACEDIM; ++d) { value.nscbc_patch_lo[f][d] = lo[d]; value.nscbc_patch_hi[f][d] = hi[d]; }
                         pp.query_required((pre + ".mdot").c_str(), value.nscbc_patch_mdot[f]);
+                        pp.query_default((pre + ".radius").c_str(), value.nscbc_patch_R[f], -1.0);   // [2026-12-22]
+                        if (value.nscbc_patch_R[f] > 0.0)
+                        {
+                            std::vector<Set::Scalar> cc; pp.queryarr((pre + ".center").c_str(), cc);
+                            if (!cc.empty() && (int)cc.size() != AMREX_SPACEDIM) Util::Abort(INFO, pre, ".center needs AMREX_SPACEDIM values");
+                            for (int d = 0; d < (int)cc.size(); ++d) value.nscbc_patch_c[f][d] = cc[d];
+                            Util::Message(INFO, "NSCBC injector patch on ", fn[f], " is CIRCULAR: radius ", value.nscbc_patch_R[f]);
+                        }
+                        pp.query_default((pre + ".T").c_str(), value.nscbc_patch_T[f], -1.0);   // [2026-12-20] Hydro2.H
+                        Set::Scalar ep0 = 0.0, ep1 = 0.0;
+                        pp.query_default("eos0.p0", ep0, 0.0); pp.query_default("eos1.p0", ep1, 0.0);
+                        if (value.nscbc_patch_T[f] > 0.0 && (ep0 != 0.0 || ep1 != 0.0))
+                            Util::Abort(INFO, pre, ".T needs ideal-gas phases (eos0.p0 = eos1.p0 = 0)");
                         std::string ty; pp.query(("nscbc." + std::string(fn[f]) + ".type").c_str(), ty);
                         if (ty.empty() || ty == "none")
                             Util::Abort(INFO, pre, ": the face must be an NSCBC face (nscbc.", fn[f], ".type)");
-                        Util::Message(INFO, "NSCBC injector patch on ", fn[f], ": mdot = ", value.nscbc_patch_mdot[f]);
+                        Util::Message(INFO, "NSCBC injector patch on ", fn[f], ": mdot = ", value.nscbc_patch_mdot[f],
+                                      value.nscbc_patch_T[f] > 0.0 ? ", T = " : "", value.nscbc_patch_T[f] > 0.0 ? std::to_string(value.nscbc_patch_T[f]) : "");
                     }
                 }
             }
@@ -3603,6 +3653,7 @@ Hydro2::RHS(int lev,
         const bool sp_on = species.on != 0;
         const int  sp_n0 = species.n0, sp_n1 = species.n1, sp_order = species.order;
         const Set::Scalar sp_tb = species.thinc_beta, sp_te = species.thinc_eps;
+        const bool cs_wall_fix = sp_on && cutsolid.on && cutsolid.wall_fix && embedded.apply && embedded.wall_flux;   // [2026-12-20]
         amrex::Array4<const Set::Scalar> sp_arr;
         amrex::Array4<Set::Scalar> sp_rhs;
         if (sp_on) { sp_arr = species.mf[lev]->const_array(mfi); sp_rhs = species_rhs_mf->array(mfi); }
@@ -5659,11 +5710,22 @@ Hydro2::RHS(int lev,
                     for (int s_ = 0; s_ < n; ++s_) r[s_] = 0.0;
                     auto face = [&](const FluxT &f, int il, int jl, int kl, int ih, int jh, int kh, Set::Scalar sign, Set::Scalar dx) {
                         const Set::Scalar F = (ph == 0) ? f.mass0 : f.mass1;
-                        const int iu = (F > 0.0) ? il : ih, ju = (F > 0.0) ? jl : jh, ku = (F > 0.0) ? kl : kh;      // upwind cell
+                        int iu = (F > 0.0) ? il : ih, ju = (F > 0.0) ? jl : jh, ku = (F > 0.0) ? kl : kh;      // upwind cell
+                        // [2026-12-20] cutsolid.wall_fix: a fluid|solid face takes the FLUID cell's composition, first order
+                        bool cs_wface = false;
+                        if (cs_wall_fix)
+                        {
+                            const bool sl_ = phisol(il, jl, kl) < 0.5, sh_ = phisol(ih, jh, kh) < 0.5;
+                            if (sl_ != sh_)
+                            {
+                                cs_wface = true;
+                                if (sl_) { iu = ih; ju = jh; ku = kh; } else { iu = il; ju = jl; ku = kl; }
+                            }
+                        }
                         const Set::Scalar mk = (ph == 0) ? rho_eta0(iu, ju, ku) : rho_eta1(iu, ju, ku);
                         Set::Scalar Y[Species::NMAX], Ff[Species::NMAX];
                         for (int s_ = 0; s_ < n; ++s_) Y[s_] = (mk > 1.0e-300) ? std::max(sp_arr(iu, ju, ku, c0 + s_), 0.0) / mk : 0.0;
-                        if (sp_order >= 2)      // limited linear face value from the upwind side (species.order = 2), THINC (3)
+                        if (sp_order >= 2 && !cs_wface)      // limited linear face value from the upwind side (species.order = 2), THINC (3)
                         {
                             const int id = (F > 0.0) ? ih : il, jd = (F > 0.0) ? jh : jl, kd = (F > 0.0) ? kh : kl;   // downwind cell
                             const int iw = 2 * iu - id, jw = 2 * ju - jd, kw = 2 * ku - kd;                           // one further upwind
@@ -5717,6 +5779,7 @@ Hydro2::RHS(int lev,
 #if AMREX_SPACEDIM == 3
                     face(flux_zlo, i, j, k - 1, i, j, k, +1.0, DX[2]); face(flux_zhi, i, j, k, i, j, k + 1, -1.0, DX[2]);
 #endif
+                    if (cs_wall_fix && phisol(i, j, k) < 0.5) for (int s_ = 0; s_ < n; ++s_) r[s_] = 0.0;   // [2026-12-20] solid: frozen
                     for (int s_ = 0; s_ < n; ++s_) sp_rhs(i, j, k, c0 + s_) = r[s_];
                 }
                 // evaporation into named species (vaporization.vapor_species / liquid_species, see Parse)
@@ -6282,6 +6345,11 @@ Hydro2::RHS(int lev,
                 auto Ms  = M_mf_in.const_array(mfi);
                 auto q0  = rho_eta0_mf_in.const_array(mfi);
                 auto q1  = rho_eta1_mf_in.const_array(mfi);
+                // [2026-12-20] cutsolid.wall_fix: the returned phase mass carries the receiving cell's mass fractions
+                const bool rd_sp = species.on && cutsolid.on && cutsolid.wall_fix && species_rhs_mf != nullptr;
+                const int rd_n0 = species.n0, rd_n1 = species.n1;
+                amrex::Array4<Set::Scalar> rd_sr; amrex::Array4<const Set::Scalar> rd_sm;
+                if (rd_sp) { rd_sr = species_rhs_mf->array(mfi); rd_sm = species.mf[lev]->const_array(mfi); }
                 rd_op.eval(bx, rd_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) -> amrex::GpuTuple<Set::Scalar, Set::Scalar, Set::Scalar> {
                     if (phi(i, j, k) < 0.5) return {0.0, 0.0, 0.0};          // receivers are fluid cells
                     Set::Scalar add[NR] = {0.0, 0.0, 0.0, 0.0, 0.0};
@@ -6299,6 +6367,14 @@ Hydro2::RHS(int lev,
                         }
                     r0(i, j, k) += add[0]; r1(i, j, k) += add[1]; Er(i, j, k) += add[2];
                     E0r(i, j, k) += add[3]; E1r(i, j, k) += add[4];
+                    if (rd_sp)
+                        for (int ph = 0; ph < 2; ++ph)
+                        {
+                            const int n = (ph == 0) ? rd_n0 : rd_n1, c0 = (ph == 0) ? 0 : rd_n0;
+                            const Set::Scalar mk = (ph == 0) ? q0(i, j, k) : q1(i, j, k);
+                            if (n == 0 || !(mk > 1.0e-300)) continue;
+                            for (int s_ = 0; s_ < n; ++s_) rd_sr(i, j, k, c0 + s_) += add[ph] * std::max(rd_sm(i, j, k, c0 + s_), 0.0) / mk;
+                        }
                     const Set::Scalar rho = std::max(q0(i, j, k) + q1(i, j, k), 1e-30);
                     const Set::Scalar dm = add[0] + add[1];
                     Set::Scalar f[3] = {0.0, 0.0, 0.0};
@@ -6646,6 +6722,8 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
     }
     if (chem.on) ReactChemistry(lev, dt);       // operator-split reaction step (the primitives are refreshed below)
     if (sponge.on) ApplySponge(lev, dt);        // [2026-12-17] absorbing layer (operator-split, primitives refreshed below)
+    if (cutsolid.on && cutsolid.sliver_fix) ApplySliverFix(lev);   // [2026-12-22] drained sliver cut cells (default off)
+    if (species_clip && species.on && species.mf[lev] != nullptr) ApplySpeciesClip(lev);   // [2026-12-22] (default off)
     if (energetic.on) ReactEnergetic(lev, dt);  // condensed reactant -> gas products (the relaxation follows below)
     // plastic relaxation of the elastic deformation (Favrie & Schmidmayer 2026); the released elastic energy becomes
     // internal energy at the re-initialisation inside the FillGhost4BC below
@@ -7819,6 +7897,80 @@ void Hydro2::AdvanceSolidTemperature(int lev, Set::Scalar time, Set::Scalar dt)
 // [2026-10-06] Default off.  Verified with the reactor and Chapman-Jouguet tests of tests/FlowChemistry.
 // Reactant -> product inside phase `chem.phase`; the heat of reaction goes into that phase's energy and into rho E
 // (sensible-energy convention, see Hydro2_Chem.H).  The reaction keeps sum(species) = phase mass exactly.
+// [2026-12-22] cutsolid.sliver_fix (see Parse): refill a drained sliver cut cell with the mean of its well-inside
+// fluid neighbours (ghosts as of the last fill: a repair of a near-empty cell, not a flux).
+void Hydro2::ApplySliverFix(int lev)
+{
+    const Set::Scalar pmax = cutsolid.sliver_phi, frac = cutsolid.sliver_frac;
+    const bool spon = species.on && species.mf[lev] != nullptr;
+    const int ns = spon ? species.mf[lev]->nComp() : 0;
+    long nfix = 0;
+    for (amrex::MFIter mfi(*eta_mf[lev], false); mfi.isValid(); ++mfi)
+    {
+        if (cutsolid.Skip(lev, mfi)) continue;
+        const amrex::Box &vb = mfi.validbox();
+        auto phi = embedded.phi_mf[lev]->const_array(mfi);
+        amrex::Array4<Set::Scalar> F[7] = {rho_eta0_mf[lev]->array(mfi), rho_eta1_mf[lev]->array(mfi), energy_per_vol_mf[lev]->array(mfi),
+                                         energy0_mf[lev]->array(mfi), energy1_mf[lev]->array(mfi), eta_mf[lev]->array(mfi), momentum_mf[lev]->array(mfi)};
+        amrex::Array4<Set::Scalar> sp; if (spon) sp = species.mf[lev]->array(mfi);
+        const auto lo = amrex::lbound(vb), hi = amrex::ubound(vb);
+        for (int k = lo.z; k <= hi.z; ++k) for (int j = lo.y; j <= hi.y; ++j) for (int i = lo.x; i <= hi.x; ++i)
+        {
+            const Set::Scalar ph = phi(i, j, k);
+            if (!(ph >= 0.5 && ph < pmax)) continue;
+            Set::Scalar acc[7 + 3 + 32] = {}; int nn = 0;
+            const int kk = (AMREX_SPACEDIM == 3) ? 1 : 0;
+            for (int c = -kk; c <= kk; ++c) for (int b = -1; b <= 1; ++b) for (int a = -1; a <= 1; ++a)
+            {
+                if (a == 0 && b == 0 && c == 0) continue;
+                if (!(phi(i + a, j + b, k + c) >= 0.6)) continue;
+                for (int q = 0; q < 6; ++q) acc[q] += F[q](i + a, j + b, k + c);
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) acc[6 + d] += F[6](i + a, j + b, k + c, d);
+                for (int s = 0; s < ns && s < 32; ++s) acc[10 + s] += sp(i + a, j + b, k + c, s);
+                ++nn;
+            }
+            if (nn == 0) continue;
+            const Set::Scalar rmean = (acc[0] + acc[1]) / nn, rho = F[0](i, j, k) + F[1](i, j, k);
+            if (!(rho < frac * rmean)) continue;
+            for (int q = 0; q < 6; ++q) F[q](i, j, k) = acc[q] / nn;
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) F[6](i, j, k, d) = acc[6 + d] / nn;
+            for (int s = 0; s < ns && s < 32; ++s) sp(i, j, k, s) = acc[10 + s] / nn;
+            ++nfix;
+        }
+    }
+    if (cutsolid.verbose > 1 && nfix) Util::Message(INFO, "cutsolid.sliver_fix: refilled ", nfix, " cells on this rank");
+}
+
+// [2026-12-22] species.clip: partial densities in [0, phase mass], renormalised to the phase mass (NaN -> 0 first).
+void Hydro2::ApplySpeciesClip(int lev)
+{
+    const int n0 = species.n0, n1 = species.n1;
+    for (amrex::MFIter mfi(*species.mf[lev], false); mfi.isValid(); ++mfi)
+    {
+        const amrex::Box &vb = mfi.validbox();
+        auto sp = species.mf[lev]->array(mfi);
+        auto r0 = rho_eta0_mf[lev]->const_array(mfi); auto r1 = rho_eta1_mf[lev]->const_array(mfi);
+        const auto lo = amrex::lbound(vb), hi = amrex::ubound(vb);
+        for (int k = lo.z; k <= hi.z; ++k) for (int j = lo.y; j <= hi.y; ++j) for (int i = lo.x; i <= hi.x; ++i)
+            for (int ph = 0; ph < 2; ++ph)
+            {
+                const int c0 = ph ? n0 : 0, nc = ph ? n1 : n0;
+                if (nc <= 0) continue;
+                const Set::Scalar m = std::max(ph ? r1(i, j, k) : r0(i, j, k), 0.0);
+                Set::Scalar sum = 0.0;
+                for (int c = c0; c < c0 + nc; ++c)
+                {
+                    Set::Scalar v = sp(i, j, k, c);
+                    if (!(v == v) || !std::isfinite(v)) v = 0.0;
+                    v = std::min(std::max(v, 0.0), m);
+                    sp(i, j, k, c) = v; sum += v;
+                }
+                if (sum > 0.0) { const Set::Scalar s = m / sum; for (int c = c0; c < c0 + nc; ++c) sp(i, j, k, c) *= s; }
+                else if (m > 0.0) sp(i, j, k, c0 + nc - 1) = m;      // all cleared: give the mass to the last species (Air)
+            }
+    }
+}
+
 // [2026-12-17] sponge absorbing layer (see Hydro2.H sponge.*)
 void Hydro2::ApplySponge(int lev, Set::Scalar dt)
 {
@@ -7843,7 +7995,7 @@ void Hydro2::ApplySponge(int lev, Set::Scalar dt)
         for (int k = lo.z; k <= hi.z; ++k) for (int j = lo.y; j <= hi.y; ++j) for (int i = lo.x; i <= hi.x; ++i)
         {
             const int id[3] = {i, j, k};
-            Set::Scalar sig = 0.0;
+            Set::Scalar sig = 0.0, sigU = 0.0, sigY = 0.0;   // sigU / sigY: momentum / composition rates (relax_u, relax_Y faces)
             Set::Scalar xcs[3] = {0, 0, 0};
             for (int d = 0; d < AMREX_SPACEDIM; ++d) xcs[d] = plo[d] + (id[d] + 0.5) * dx[d];
             for (int d = 0; d < AMREX_SPACEDIM; ++d)
@@ -7864,6 +8016,10 @@ void Hydro2::ApplySponge(int lev, Set::Scalar dt)
                     Set::Scalar sg = A * std::pow((W - dist) / W, pw);
                     if (s2 > 0.0) { const Set::Scalar st = std::sqrt(s2); sg = (st < W) ? sg * std::pow((W - st) / W, pw) : 0.0; }
                     sig = std::max(sig, sg);
+                    if (sponge.relax_Y[2 * d + sd]) sigY = std::max(sigY, sg);
+                    const int ru = sponge.relax_u[2 * d + sd];
+                    if (ru == 1) sigU = std::max(sigU, sg);
+                    else if (ru == 2 && ((sd == 0) ? (M(i, j, k, d) > 0.0) : (M(i, j, k, d) < 0.0))) sigU = std::max(sigU, sg);   // inflow only
                 }
             }
             if (!(sig > 0.0)) continue;
@@ -7876,17 +8032,31 @@ void Hydro2::ApplySponge(int lev, Set::Scalar dt)
             E0(i, j, k) += f * (a0 * ek0 - E0(i, j, k));
             E1(i, j, k) += f * (a1 * ek1 - E1(i, j, k));
             Set::Scalar ke = 0.0;
-            for (int d = 0; d < AMREX_SPACEDIM; ++d)
+            if (!sponge.any_norelax)
             {
-                M(i, j, k, d) += f * (rho * sponge.u[d] - M(i, j, k, d));
-                ke += M(i, j, k, d) * M(i, j, k, d);
+                for (int d = 0; d < AMREX_SPACEDIM; ++d)
+                {
+                    M(i, j, k, d) += f * (rho * sponge.u[d] - M(i, j, k, d));
+                    ke += M(i, j, k, d) * M(i, j, k, d);
+                }
+            }
+            else    // [2026-12-21] keep the velocity where only relax_u = 0 faces act; relax it at rate sigU elsewhere
+            {
+                const Set::Scalar fu = 1.0 - std::exp(-sigU * dt), rhoo = std::max(m0o + m1o, small);
+                for (int d = 0; d < AMREX_SPACEDIM; ++d)
+                {
+                    const Set::Scalar Mv = M(i, j, k, d) * rho / rhoo;      // same velocity, new density
+                    M(i, j, k, d) = Mv + fu * (rho * sponge.u[d] - Mv);
+                    ke += M(i, j, k, d) * M(i, j, k, d);
+                }
             }
             E(i, j, k) = E0(i, j, k) + E1(i, j, k) + 0.5 * ke / rho;
             if (spon)
             {
                 const Set::Scalar s0 = (m0o > 0.0) ? m0 / m0o : 0.0, s1 = (m1o > 0.0) ? m1 / m1o : 0.0;
-                for (int c = 0; c < n0; ++c) { sp(i, j, k, c) *= s0; if (tY0) sp(i, j, k, c) += f * (sponge.Y0[c] * m0 - sp(i, j, k, c)); }
-                for (int c = 0; c < n1; ++c) { sp(i, j, k, n0 + c) *= s1; if (tY1) sp(i, j, k, n0 + c) += f * (sponge.Y1[c] * m1 - sp(i, j, k, n0 + c)); }
+                const Set::Scalar fY = sponge.any_noY ? 1.0 - std::exp(-sigY * dt) : f;   // [2026-12-22] relax_Y
+                for (int c = 0; c < n0; ++c) { sp(i, j, k, c) *= s0; if (tY0) sp(i, j, k, c) += fY * (sponge.Y0[c] * m0 - sp(i, j, k, c)); }
+                for (int c = 0; c < n1; ++c) { sp(i, j, k, n0 + c) *= s1; if (tY1) sp(i, j, k, n0 + c) += fY * (sponge.Y1[c] * m1 - sp(i, j, k, n0 + c)); }
             }
         }
     }
@@ -9274,14 +9444,19 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
             const auto pdx = geom[lev].CellSizeArray();
             Set::Scalar blo[3] = {0, 0, 0}, bhi[3] = {0, 0, 0};
             for (int d = 0; d < AMREX_SPACEDIM; ++d) { blo[d] = nscbc_patch_lo[f][d]; bhi[d] = nscbc_patch_hi[f][d]; }
+            const Set::Scalar pR = nscbc_patch_R[f];   // [2026-12-22] circular patch (<= 0: box only)
+            Set::Scalar pc[3] = {0, 0, 0};
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) pc[d] = nscbc_patch_c[f][d];
             const Set::Scalar mn = (ps == 0 ? 1.0 : -1.0) * nscbc_patch_mdot[f];   // inward normal momentum
             const Set::Scalar sm = small;
+            const Set::Scalar Tp = nscbc_patch_T[f];   // [2026-12-20] injection temperature (<= 0: zero gradient)
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
             for (amrex::MFIter mfi(*eta_mf[lev], false); mfi.isValid(); ++mfi)
             {
                 const amrex::Box gb = mfi.growntilebox(nghost);
+                auto Tb = T_mf[lev]->const_array(mfi);
                 auto eta = eta_mf[lev]->array(mfi);
                 auto r0 = rho_eta0_mf[lev]->array(mfi);
                 auto r1 = rho_eta1_mf[lev]->array(mfi);
@@ -9320,6 +9495,13 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
                         const Set::Scalar xc = plo[d] + (b[d] + 0.5) * pdx[d];
                         if (d != pd && (xc < blo[d] || xc > bhi[d])) return;
                     }
+                    if (pR > 0.0)
+                    {
+                        Set::Scalar r2 = 0.0;
+                        for (int d = 0; d < AMREX_SPACEDIM; ++d)
+                            if (d != pd) { const Set::Scalar o = plo[d] + (b[d] + 0.5) * pdx[d] - pc[d]; r2 += o * o; }
+                        if (r2 > pR * pR) return;
+                    }
                     const int bi = b[0], bj = b[1], bk = b[2];
                     const Set::Scalar rb = amrex::max(rt(bi, bj, bk), sm);
                     Set::Scalar keb = 0.0;
@@ -9330,6 +9512,13 @@ void Hydro2::FillGhost4BC(int lev, Set::Scalar time)
                     E0(i, j, k) = E0(bi, bj, bk); E1(i, j, k) = E1(bi, bj, bk);
                     pr(i, j, k) = pr(bi, bj, bk); gm(i, j, k) = gm(bi, bj, bk); pz(i, j, k) = pz(bi, bj, bk);
                     for (int d = 0; d < AMREX_SPACEDIM; ++d) M(i, j, k, d) = (d == pd) ? mn : 0.0;
+                    if (Tp > 0.0)
+                    {   // [2026-12-20] patch.T: rho_k *= T_b / T_p at the boundary pressure (ideal gas: rho e unchanged)
+                        const Set::Scalar sT = amrex::max(Tb(bi, bj, bk), sm) / Tp;
+                        r0(i, j, k) *= sT; r1(i, j, k) *= sT; rt(i, j, k) *= sT;
+                        E(i, j, k) = E(bi, bj, bk) - keb + 0.5 * mn * mn / amrex::max(rb * sT, sm);
+                    }
+                    else
                     E(i, j, k) = E(bi, bj, bk) - keb + 0.5 * mn * mn / rb;
                 });
             }
@@ -10464,6 +10653,8 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
     StepDiagTimer _sd_sub(stepdiag.sub[0]);
     if (!visc_subcycle) return;
     const int esv = elastic.on && elastic.visc_on, esv_ph = elastic.sp_ph;     // [2026-12-16] per-species viscosity
+    const int edv = esv && elastic.dmg_on && elastic.dmg_visc >= 0.0;          // [2026-12-23] failed material -> damage.visc
+    const Set::Scalar dvis = elastic.dmg_visc;
     if (mu0 == 0.0 && mu1 == 0.0 && mu0_b == 0.0 && mu1_b == 0.0 && !esv) return;
     if (!(dt > 0.0)) return;
 
@@ -10480,10 +10671,13 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
         return e_raw * m0 + (1.0 - e_raw) * m1;
     };
     // ... of a cell: with elastic.visc.on the species phase takes its species-weighted viscosity (Hydro2_Solid.H)
-    auto mu_cell = [=] AMREX_GPU_DEVICE(const amrex::Array4<const Set::Scalar> &sp, int a, int b, int c, Set::Scalar e_raw) -> Set::Scalar {
+    auto mu_cell = [=] AMREX_GPU_DEVICE(const amrex::Array4<const Set::Scalar> &sp, const amrex::Array4<const Set::Scalar> &eb,
+                                        const amrex::Array4<const Set::Scalar> &r0, const amrex::Array4<const Set::Scalar> &r1,
+                                        int a, int b, int c, Set::Scalar e_raw) -> Set::Scalar {
         Set::Scalar d_;
         if (!esv) return mu_of(e_raw, d_);
-        const Set::Scalar mp = elastic.phaseVisc(sp, a, b, c, esv_ph ? m1 : m0);
+        Set::Scalar mp = elastic.phaseVisc(sp, a, b, c, esv_ph ? m1 : m0);
+        if (edv) { const Set::Scalar dd = elastic.dAt(eb, a, b, c, r0(a, b, c), r1(a, b, c)); mp = (1.0 - dd) * mp + dd * dvis; }
         return esv_ph ? e_raw * m0 + (1.0 - e_raw) * mp : e_raw * mp + (1.0 - e_raw) * m1;
     };
 
@@ -10498,8 +10692,10 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
             auto eta = eta_mf[lev]->const_array(mfi);
             auto rho = density_mf[lev]->const_array(mfi);
             amrex::Array4<const Set::Scalar> sp; if (esv) sp = species.mf[lev]->const_array(mfi);
+            amrex::Array4<const Set::Scalar> eb, r0a, r1a;
+            if (edv) { eb = elastic.ebasis_mf[lev]->const_array(mfi); r0a = rho_eta0_mf[lev]->const_array(mfi); r1a = rho_eta1_mf[lev]->const_array(mfi); }
             rop.eval(bx, rdat, [=] AMREX_GPU_DEVICE(int i, int j, int k) -> amrex::GpuTuple<Set::Scalar> {
-                Set::Scalar mu = mu_cell(sp, i, j, k, eta(i, j, k));
+                Set::Scalar mu = mu_cell(sp, eb, r0a, r1a, i, j, k, eta(i, j, k));
                 Set::Scalar lam = eta(i, j, k) * l0 + (1.0 - eta(i, j, k)) * l1;
                 if (fflux)   // flux form: the largest face viscosity of the cell sets its diffusion rate
                 {
@@ -10509,7 +10705,7 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
                         for (int sg = -1; sg <= 1; sg += 2)
                         {
                             const int a = i + (q == 0 ? sg : 0), b = j + (q == 1 ? sg : 0), c = k + (q == 2 ? sg : 0);
-                            const Set::Scalar mn = mu_cell(sp, a, b, c, eta(a, b, c));
+                            const Set::Scalar mn = mu_cell(sp, eb, r0a, r1a, a, b, c, eta(a, b, c));
                             const Set::Scalar ln = eta(a, b, c) * l0 + (1.0 - eta(a, b, c)) * l1;
                             mu  = std::max(mu, HarmonicMean(mc, mn));
                             lam = std::max(lam, std::abs(HarmonicMean(lc, ln)));
@@ -10572,10 +10768,12 @@ void Hydro2::SubcycleBulkViscous(int lev, Set::Scalar time, Set::Scalar dt)
                 auto U = Uv.array(mfi);
                 auto W = Mu.array(mfi);
                 amrex::Array4<const Set::Scalar> sp; if (esv) sp = species.mf[lev]->const_array(mfi);
+                amrex::Array4<const Set::Scalar> eb, r0a, r1a;
+                if (edv) { eb = elastic.ebasis_mf[lev]->const_array(mfi); r0a = rho_eta0_mf[lev]->const_array(mfi); r1a = rho_eta1_mf[lev]->const_array(mfi); }
                 amrex::ParallelFor(gb, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
                     const Set::Scalar rc = std::max(rho(i, j, k), sm);
                     for (int d = 0; d < AMREX_SPACEDIM; ++d) U(i, j, k, d) = M(i, j, k, d) / rc;
-                    W(i, j, k, 0) = mu_cell(sp, i, j, k, eta(i, j, k));
+                    W(i, j, k, 0) = mu_cell(sp, eb, r0a, r1a, i, j, k, eta(i, j, k));
                     W(i, j, k, 1) = eta(i, j, k) * l0 + (1.0 - eta(i, j, k)) * l1;
                 });
             }

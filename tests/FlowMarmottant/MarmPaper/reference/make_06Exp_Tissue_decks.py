@@ -30,7 +30,9 @@ HEADER = """# ===== 06Exp {tag}_Tissue (2026-12-16): the 06Exp {tag} deck with t
 #   NOT in the paper (assumed): gel density and sound speed = water's (PEG hydrogel is mostly water; same stiffened
 #   gas, so the NSCBC drive sees one EOS), gel viscosity at MHz = water's 0.954 mPa s.
 # Model: water and gel are SPECIES of the liquid phase (species.eos = mixture, identical EOS constants);
-#   the gel species carries the shear modulus (elastic.species.mu, Favrie-Gavrilyuk-Saurel cobasis, hllc_elastic),
+#   the gel species carries the shear modulus (elastic.species.mu, Favrie-Gavrilyuk-Saurel cobasis, hllc_elastic) with the
+#   NEO-HOOKEAN tissue law (elastic.law = 1, 2026-12-23; dissertation sec:solid_tissue: the default Favrie energy is far
+#   too stiff at the O(1) strains next to a cavitating bubble),
 #   per-species Kelvin-Voigt viscosity elastic.visc (water cells stay fluid for the Riemann shear coupling).
 #   Gel surface at z = {zs:.2f} um (where the rigid wall was: same 0.60 um water film to the bubble), tanh profile of width
 #   epsilon.  The box is extended {ng} base cells ({th:.2f} um of gel) above it; the gel is acoustically water, so the
@@ -39,7 +41,7 @@ HEADER = """# ===== 06Exp {tag}_Tissue (2026-12-16): the 06Exp {tag} deck with t
 #   Hilgenfeldt 2003).
 # Tearing (D1 strain-threshold damage) is OFF: the paper gives no failure strain for its PEG.  To test it, uncomment
 #   the elastic.damage block below and set a failure strain (e.g. 0.38, liver, Mancia et al. 2019).
-# CHECK FIRST: the elastic solid has been unit-tested single-level only (T1/T2/D1); this deck runs it with AMR
+# CHECK FIRST: the elastic solid has been unit-tested single-level only (T1/T2/D1, T4/T5 2026-12-23); this deck runs it with AMR
 #   (max_level 4) -- run the short gate (stop_time 2e-7) and look at the cobasis/stress fields near the bubble.
 #
 """
@@ -70,6 +72,7 @@ elastic.on         = 1
 elastic.mu0        = {G:.4e}       # gel shear modulus G = E/3, E = 0.53 kPa (Cattaneo 2025 Methods)
 elastic.rhoref0    = 997.8
 elastic.species.mu = 0.0 {G:.4e}   # water, gel
+elastic.law        = 1              # [2026-12-23] neo-Hookean Kelvin-Voigt tissue (S = mu dev(Gt^-1)); 0 = Favrie 2009 energy
 elastic.visc.on    = 1
 elastic.visc.mu    = 9.54e-04 9.54e-04   # water (paper); gel = water (assumed, no MHz value for PEG)
 
@@ -92,6 +95,7 @@ sonopor.log_int   = 1
 # --- D1 tearing (off: no PEG failure strain in the paper) ---
 # elastic.damage.on = 1
 # elastic.damage.species.strain = 0.0 0.38      # water never fails; gel ultimate Hencky von Mises strain
+# elastic.damage.visc = 9.54e-04                # [2026-12-23] torn gel takes the water viscosity (Movahed 2016)
 """
 
 
@@ -116,6 +120,9 @@ def make(tag):
         f"amr.n_cell           = {m.group(1)} {m.group(2)} {nz}     # base dx 1.84375e-06; +{N_GEL} z cells of gel")
     sub(r"^plot_file\s*=\s*(\S+)", lambda mm: f"plot_file = {mm.group(1)}_Tissue")
     sub(r"^Riemann_Solver\.type\s*=.*$", "# Riemann_Solver.type: see the SOFT SUBSTRATE block")
+    # [2026-12-23] WENO5: MUSCL2 over-damps the elastic bubble response (~10-12% low R(t) at R0/dx = 10, first-order
+    # convergent); WENO5 is within 1% of Keller-Miksis (dissertation sec:val_tissue, tests/FlowTissue T4/T4w)
+    sub(r"^Limiter\.type\s*=.*$", "Limiter.type        = weno5     # [2026-12-23] tissue decks: WENO5 (MUSCL2 over-damps the elastic gel; sec:val_tissue)")
     # top face: rigid wall -> 6th driven NSCBC face (copy of the zlo block)
     zlo = re.search(r"^(nscbc\.zlo\..*\n)+", s, re.M).group(0)
     sub(r"^nscbc\.zhi\.type\s*=.*$", zlo.replace("nscbc.zlo.", "nscbc.zhi.").rstrip("\n")

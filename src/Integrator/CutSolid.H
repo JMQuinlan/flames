@@ -25,6 +25,9 @@ public:
     int full_steps = 2;    // cutsolid.full_steps: unskipped level steps after each (re)build (derived-field ping-pong)
     int balance = 1;       // cutsolid.balance: 1 = distribute boxes by active-cell cost (MakeDistributionMap)
     int verbose = 1;       // cutsolid.verbose
+    int sliver_fix = 0;    // cutsolid.sliver_fix: [2026-12-22] refill drained sliver cut cells (0 = off, bit-identical)
+    Set::Scalar sliver_phi = 0.55, sliver_frac = 0.05;   // cutsolid.sliver_phi / sliver_frac
+    int wall_fix = 0;      // cutsolid.wall_fix: [2026-12-20] species at the wall faces from the FLUID cell, solid species frozen (0 = off, bit-identical)
     struct Level {
         amrex::BoxArray ba;
         std::vector<char> skip;     // per box (global index): 1 = deep solid, skipped
