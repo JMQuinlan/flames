@@ -1275,6 +1275,24 @@ void Hydro2::Parse(Hydro2& value, IO::ParmParse& pp)
         // but zeroes (q < 0) or multiplies (q > 0) the trace gas energy in band-tail cells (160 kPa
         // diagnosis: tail gas at 34 K, then 1e5 K, before the blow-up).
         pp_query_default("relax.sch20", value.relax_sch20, 0);
+        // relax.closure_newton (2026-12-24, default 1): solve the SAME residual of the sch20 = 0 closure (isentropic +
+        // shared specific heat q) by Newton with its analytic derivative, from the acoustic guess
+        // sum(alpha_k p_k / rho_k c_k^2) / sum(alpha_k / rho_k c_k^2).  A plain Newton is tried first and accepted only on
+        // a decreasing crossing inside [lo, hi] away from the gas pole; otherwise the bracket of the 0 path is built and
+        // a safeguarded (bisecting) Newton runs in it.  Same tolerances and acceptance checks as 0.
+        // 0 = the Illinois regula falsi over [p_floor, 1e4 p_max] (~57 iterations per cell; 2.4 x the step cost of 1
+        // in the AIAA2027 N100 droplet decks).  1 and 0 give the same root to round-off, not bit-identical.
+        pp_query_validate("relax.closure_newton", value.relax_closure_newton, {1, 0});   // [2026-12-24] default 1 (user)
+        // ghost.skip_stage_refill (2026-12-24): with RK, AMReX calls the post-stage hook and then the RHS on the SAME
+        // stage state (RKIntegrator::advance, stages i > 0; solution_new aliases the working arrays).  Both ran
+        // FillGhost4BC (relaxation + primitive rebuild over the grown boxes) on identical data at the same stage time.
+        // With 1 the RHS skips it when the hook has just filled this level at this time.  Stage 1 keeps its fill (on
+        // fine levels the coarse data, hence the coarse-fine ghosts, changed since the previous step's last fill).
+        // SSP-RK3: 6 -> 4 fills per step.  Not bit-identical (a second relaxation moves round-off).
+        // NOT round-off with Marmottant shells + the viscous path-integrated jump (the second fill recomputes J and the
+        // shell Gamma/c rescale): FlowMarmottant/input_osc2d_unit 200 steps, 1 vs 0: p 16 %, eta 6.5e-4.  Default 0
+        // (user, 2026-12-24); the AIAA2027_Chem CH4 decks set 1.
+        pp_query_validate("ghost.skip_stage_refill", value.ghost_skip_stage_refill, {0, 1});
         // face.two_pressure (option 10, 2026-11-11): the face reconstruction assumed ONE pressure
         // (p_mix) for both phases, but the cells keep the gas at p_liq + Delta (Laplace jump).  Where the
         // liquid is in tension p_mix < 0 while the gas pressure is still positive, so the face put the gas
@@ -3147,7 +3165,9 @@ Hydro2::RHS(int lev,
     }
 
     // Primitive Fields (with BCs)
-    FillGhost4BC(lev, time);
+    // ghost.skip_stage_refill: the post-stage hook filled exactly this state (same level, same stage time) just before
+    if (!(ghost_skip_stage_refill && fg_fresh_lev == lev && fg_fresh_time == time)) FillGhost4BC(lev, time);
+    fg_fresh_lev = -1;
 
     // Pre-Source Terms
 #ifdef AMREX_USE_OMP
@@ -6679,6 +6699,7 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
 
         // Fill all ghost cells (uses 6-eq primitive recovery internally)
         FillGhost4BC(lev, time);
+        fg_fresh_lev = lev; fg_fresh_time = time;     // ghost.skip_stage_refill: the RHS that follows may reuse this fill
 
         // Copy back
         amrex::MultiFab::Copy(stage_mf[0], *rho_eta0_mf[lev],       0, 0, 1,              nghost);
@@ -6719,7 +6740,9 @@ void Hydro2::Advance(int lev, Set::Scalar time, Set::Scalar dt)
     // ------------------------------------------------------------------
     defer_relax = false;
     if (ablation.on && ablation.conduction) ablation.qs_mf[lev]->setVal(0.0);
+    fg_fresh_lev = -1;
     timeintegrator.advance(solution_old, solution_new, time, dt);
+    fg_fresh_lev = -1;
     // [2026-12-16] CutSolid: skipped boxes had zero RHS; restore their state bit-exactly (the RK
     // combinations a u + (1 - a) u are not exact in floating point), so the deep solid stays frozen.
     if (cutsolid.Active(lev))
@@ -12542,6 +12565,7 @@ void Hydro2::RelaxAndReinit(int lev)
     const int opt8 = relax_opt8;                  // relax.opt8: gas keeps its energy instead of the 0 K floor
     const int opt9 = relax_opt9;                  // relax.opt9: freeze alpha only where a phase has no mass
     const int sch20c = relax_sch20;               // relax.sch20: Sch20 closure only
+    const int cnewt = relax_closure_newton;       // relax.closure_newton: Newton for the closure above
     const int         max_iter    = 30;
     const Set::Scalar newton_tol  = 1.0e-10;
     const int         bisect_max  = 120;
@@ -13427,6 +13451,63 @@ void Hydro2::RelaxAndReinit(int lev)
                 const Set::Scalar pbase = p_tfloor;
                 Set::Scalar lo = pbase + 1.0e-9 * std::max(std::abs(pbase), 1.0);
                 Set::Scalar hi = 1.0e4 * std::max(std::max(std::abs(p0_pre), std::abs(p1_pre)), 1.0e5);
+                // relax.closure_newton: Newton on the same f(p) as mstate (one pow per phase gives f and f').
+                // Per phase (p_k its pressure, b_k = p_k + g pi):
+                //   dv_ks/dp = -v_ks / (g (p_k + pi)),  de_ks/dp = -p_k dv_ks/dp (isentrope),
+                //   dq/dp = -(sum arh_k de_ks/dp) / rhoM,  dv_k/dp = dv_ks/dp + (g - 1) (dq/dp - q / b_k) / b_k.
+                auto mstate_d = [=](Set::Scalar pl, Set::Scalar &df) -> Set::Scalar {
+                    const Set::Scalar pg = pl + Dj;
+                    const Set::Scalar v0s = v00 * std::pow(c0 / (pl + pi0_), 1.0 / gam0);
+                    const Set::Scalar v1s = v10 * std::pow(c1 / (pg + pi1_), 1.0 / gam1);
+                    const Set::Scalar b0 = pl + gam0 * pi0_, b1 = pg + gam1 * pi1_;
+                    const Set::Scalar q = (rheM - arh0_loc * (b0 * v0s / (gam0 - 1.0))
+                                                - arh1_loc * (b1 * v1s / (gam1 - 1.0))) / rhoM;
+                    const Set::Scalar dv0s = -v0s / (gam0 * (pl + pi0_)), dv1s = -v1s / (gam1 * (pg + pi1_));
+                    const Set::Scalar dq = (arh0_loc * pl * dv0s + arh1_loc * pg * dv1s) / rhoM;
+                    df = arh0_loc * (dv0s + (gam0 - 1.0) * (dq - q / b0) / b0)
+                       + arh1_loc * (dv1s + (gam1 - 1.0) * (dq - q / b1) / b1);
+                    return arh0_loc * (v0s + (gam0 - 1.0) * q / b0) + arh1_loc * (v1s + (gam1 - 1.0) * q / b1) - 1.0;
+                };
+                // Initial guess: the linearised (acoustic) relaxation pressure, each phase weighted by its
+                // compressibility alpha_k / (rho_k c_k^2) = alpha_k / (g_k (p_k + pi_k)) (SG): the soft phase sets
+                // the pressure.  30-step N100 droplet counts: 1.36 f evaluations per solve vs 1.59 from the
+                // volume-weighted mixture pressure (Sch20 eq. 8).
+                const Set::Scalar wg0 = a1 / (gam0 * c0), wg1 = a2 / (gam1 * c1);
+                const Set::Scalar p_guess = (wg0 * p0_pre + wg1 * (p1_pre - Dj)) / (wg0 + wg1);
+                bool fast = false;
+                Set::Scalar pm = lo, fm = 0.0;
+                if (cnewt)
+                {
+                    // Fast path, no bracket: plain Newton from the guess; accepted only if it converges inside
+                    // [lo, hi] on a DECREASING crossing (f' < 0: the physical root; the spurious root next to the
+                    // gas pole is an increasing crossing) and clear of the gas pole.  Anything else -> the
+                    // bracketed solve below, as with closure_newton = 0.
+                    const Set::Scalar scl = std::max(std::max(std::abs(p0_pre), std::abs(p1_pre)), 1.0e5);
+                    Set::Scalar p = p_guess, df = 0.0;
+                    if (p > lo && p < hi)
+                    {
+                        for (int it = 0; it < 12; ++it)
+                        {
+                            const Set::Scalar f = mstate_d(p, df);
+                            if (!(f == f) || !(df < 0.0)) break;
+                            if (std::abs(f) < 1.0e-13) { fast = true; break; }
+                            const Set::Scalar pn = p - f / df;
+                            if (!(pn > lo && pn < hi)) break;
+                            if (std::abs(pn - p) < 1.0e-14 * std::max(std::abs(p), 1.0)) { p = pn; const Set::Scalar f2 = mstate_d(p, df); fast = (f2 == f2) && df < 0.0; break; }
+                            p = pn;
+                        }
+                    }
+                    if (fast && !(p + Dj + pi1_ > 1.0e-3 * scl && p + pi0_ > 1.0e-3 * scl)) fast = false;
+                    if (fast)
+                    {
+                        pm = p;
+                        fm = mstate(pm, v0, v1, qq);
+                        fast = (std::abs(fm) < 1.0e-8) && (v0 > 0.0) && (v1 > 0.0) && (qq == qq);
+                    }
+                }
+                bool ok = fast;
+                if (!fast)
+                {
                 Set::Scalar flo = mstate(lo, v0, v1, qq), fhi = mstate(hi, v0, v1, qq);
                 // With q < 0 a spurious root sits within ~1 Pa of the gas EOS pole (p_gas -> -pi_gas),
                 // so f(lo) < 0.  Raise lo (x4 steps from the pole) until f > 0: the bracket
@@ -13441,9 +13522,28 @@ void Hydro2::RelaxAndReinit(int lev)
                         if (ft > 0.0) { lo = pbase + dd; flo = ft; if (rhd) rsp(i, j, k, 9) += 1.0; break; }
                     }
                 }
-                bool ok = (flo == flo) && (fhi == fhi) && (flo > 0.0) && (fhi < 0.0);
-                Set::Scalar pm = lo, fm = flo;
-                if (ok)
+                ok = (flo == flo) && (fhi == fhi) && (flo > 0.0) && (fhi < 0.0);
+                pm = lo; fm = flo;
+                if (ok && cnewt)
+                {
+                    // bracketed (safeguarded) Newton: bisection whenever a step leaves [lo, hi]
+                    pm = p_guess;
+                    if (!(pm > lo && pm < hi)) pm = 0.5 * (lo + hi);
+                    for (int it = 0; it < 200; ++it)
+                    {
+                        Set::Scalar df;
+                        fm = mstate_d(pm, df);
+                        if (std::abs(fm) < 1.0e-13 || (hi - lo) < 1.0e-14 * std::max(std::abs(pm), 1.0)) break;
+                        if (fm > 0.0) lo = pm; else hi = pm;
+                        Set::Scalar pn = pm - fm / df;
+                        if (!(pn > lo && pn < hi)) pn = 0.5 * (lo + hi);
+                        if (std::abs(pn - pm) < 1.0e-14 * std::max(std::abs(pm), 1.0)) { pm = pn; break; }
+                        pm = pn;
+                    }
+                    fm = mstate(pm, v0, v1, qq);
+                    ok = (std::abs(fm) < 1.0e-8) && (v0 > 0.0) && (v1 > 0.0) && (qq == qq);
+                }
+                else if (ok)
                 {
                     // Illinois regula falsi, bisection every 4th step for safety
                     int side = 0;
@@ -13459,6 +13559,7 @@ void Hydro2::RelaxAndReinit(int lev)
                     fm = mstate(pm, v0, v1, qq);
                     ok = (std::abs(fm) < 1.0e-8) && (v0 > 0.0) && (v1 > 0.0) && (qq == qq);
                 }
+                }   // !fast
                 if (ok)
                 {
                     Set::Scalar a1m = arh0_loc * v0, a2m = arh1_loc * v1;

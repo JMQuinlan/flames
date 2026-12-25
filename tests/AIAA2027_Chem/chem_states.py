@@ -25,15 +25,20 @@ Also computed (for the README expectations and the deck comments, NOT fitted to 
 Optional _premix family (offered, not the default): the same u_s into pre-vaporised stoichiometric n-dodecane/air at
 400 K, 1 atm (dew point 361 K; the Nov 2026 det1119 carrier).
 """
-import json, math, os, warnings
+import json, math, os, sys, warnings
 import numpy as np
 import cantera as ct
 from scipy.optimize import brentq
 
 warnings.filterwarnings("ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
+# [2026-12-24] --fuel CH4: liquid-methane column with the PelePhysics JL4 mechanism (Jones & Lindstedt 1988 global
+# 4-step, 7 species) -> chem_states_CH4.json; no premix family.  Default (no option): n-dodecane / dodecane_lu, unchanged.
+FUEL = sys.argv[sys.argv.index("--fuel") + 1] if "--fuel" in sys.argv else "C12"
+MECHNAME, FUEL_SP, JSON_OUT = {"C12": ("dodecane_lu", "NC12H26", "chem_states.json"),
+                               "CH4": ("JL4", "CH4", "chem_states_CH4.json")}[FUEL]
 MECH = os.path.abspath(os.path.join(HERE, "..", "..", "ext", "AMReX-Combustion", "PelePhysics", "Mechanisms",
-                                    "dodecane_lu", "mechanism.yaml"))
+                                    MECHNAME, "mechanism.yaml"))
 g = ct.Solution(MECH)
 
 # ../AIAA2027/FuelDroplet/make_fuel_decks.py air
@@ -92,7 +97,7 @@ def tau_cv(T, p, Y, tmax=1e-3):
 
 def stoich_Y():
     g.TP = 300.0, P1
-    g.set_equivalence_ratio(1.0, "NC12H26:1", "O2:1,N2:3.76")
+    g.set_equivalence_ratio(1.0, f"{FUEL_SP}:1", "O2:1,N2:3.76")
     return g.Y.copy()
 
 
@@ -104,25 +109,27 @@ def T_ad(T, p, Y):
 
 def transport(T, p, Y):
     """mu, k of the gas and the mixture-averaged diffusivity of a trace of NC12H26 in it."""
-    Yt = Y.copy(); Yt[g.species_index("NC12H26")] += 1e-8; Yt /= Yt.sum()
+    Yt = Y.copy(); Yt[g.species_index(FUEL_SP)] += 1e-8; Yt /= Yt.sum()
     g.TPY = T, p, Yt
-    return g.viscosity, g.thermal_conductivity, float(g.mix_diff_coeffs_mass[g.species_index("NC12H26")])
+    return g.viscosity, g.thermal_conductivity, float(g.mix_diff_coeffs_mass[g.species_index(FUEL_SP)])
 
 
 def main():
     Yair = Yvec(Y_AIR)
     Yst = stoich_Y()
     out = dict(mech=MECH, a1_study=A1, T1_air=T1_AIR, p1=P1, Y_air=Y_AIR, species=g.species_names,
-               Y_premix={n: float(Yst[g.species_index(n)]) for n in ("NC12H26", "O2", "N2")},
+               Y_premix={n: float(Yst[g.species_index(n)]) for n in (FUEL_SP, "O2", "N2")}, fuel=FUEL, fuel_species=FUEL_SP,
                T1_premix=T1_PREMIX, air={}, premix={})
     # dew point of the premix carrier (Antoine fit of ../AIAA2027/FuelDroplet/fluids.py)
-    g.TPY = T1_PREMIX, P1, Yst
-    Xf = g["NC12H26"].X[0]
-    A, B, C = 4.24814, 1729.45, -82.0
-    out["premix_dew_K"] = brentq(lambda T: 1e5 * 10 ** (A - B / (T + C)) - Xf * P1, 250, 480)
+    if FUEL == "C12":
+        g.TPY = T1_PREMIX, P1, Yst
+        Xf = g["NC12H26"].X[0]
+        A, B, C = 4.24814, 1729.45, -82.0
+        out["premix_dew_K"] = brentq(lambda T: 1e5 * 10 ** (A - B / (T + C)) - Xf * P1, 250, 480)
+    fams = (("air", T1_AIR, Yair), ("premix", T1_PREMIX, Yst)) if FUEL == "C12" else (("air", T1_AIR, Yair),)
     for Ms in MACHS:
         us = Ms * A1
-        for fam, T1, Y1 in (("air", T1_AIR, Yair), ("premix", T1_PREMIX, Yst)):
+        for fam, T1, Y1 in fams:
             s = frozen_rh(T1, Y1, us)
             s["us"] = us
             s["Ms_local"] = us / s["a1"]
@@ -136,7 +143,7 @@ def main():
                   f"T2 {s['T2']:7.1f}  u2 {s['u2']:8.2f}  M2 {s['M2']:.3f}  T0 {s['T0']:7.1f}  "
                   f"tau(T2) {s['tau_T2_phi1'] * 1e6:9.3f} us  tau(T0) {s['tau_T0_phi1'] * 1e6:9.3f} us  "
                   f"Tad {s['T_ad_phi1_from_T0']:6.0f}  mu {s['mu2']:.3e}  k {s['k2']:.4f}  D {s['D_fuel2']:.3e}")
-    with open(os.path.join(HERE, "chem_states.json"), "w") as fh:
+    with open(os.path.join(HERE, JSON_OUT), "w") as fh:
         json.dump(out, fh, indent=1)
 
 

@@ -248,8 +248,104 @@ physics was run.
   per cell from `chem_params.txt` times the 3-D cell count.
 - **Keep from this study:** the real-gas states (`chem_states.py`), `chem.T_min`, and `trace_rho`.
 
+## Methane / JL4 (2026-12-24, N100 only)
+
+User request: cut the matrix to N100, switch to methane and the PelePhysics `JL4` mechanism, and bring the node count
+down to the level of the non-reacting AIAA2027 decks. The column is **liquid methane** at its 1 atm boiling point
+(user choice). Files:
+
+- `../AIAA2027/FuelDroplet`: `FLUIDS["methane"]` in `fluids.py` (NIST WebBook, Setzmann & Wagner 1991 EOS:
+  `data/NIST_methane_sat_111.67-185K.tsv`, `data/NIST_methane_isobar_1atm_200-800K.tsv`). The `CH4_D10um_Ms*_N100`
+  and `_vap` base decks come from `cases.py`. Re-running `make_fuel_decks.py` leaves every existing deck unchanged.
+- `chem_states.py --fuel CH4` writes `chem_states_CH4.json` (JL4 thermo; post-shock states identical to the dodecane
+  study, same air). The default run (dodecane) is unchanged.
+- `make_ch4_decks.py` writes `input_CH4_D10um_Ms<M>_N100_vap_chem` / `_vap_pele` (`edit_deck()` of
+  `make_chem_decks.py` plus the methane lines in `ch4_edits()`), the Slurm files `RunFDC_CH4_*`, and
+  `RunFDC_submit_all_CH4.sh`.
+- Binary: `bin/hydro2-2d-g++-jl4`
+  (`make -j16 POSTFIX=2d-g++-jl4 AMREX_TARGET=... HYDRO2_MECH=ext/AMReX-Combustion/PelePhysics/Mechanisms/JL4 bin/hydro2-2d-g++-jl4`).
+
+Liquid methane at 111.67 K: rho 422.35 kg/m3, c 1338 m/s, cv 2056 J/kg/K (SG gamma 3.337, pinf 2.265e8 Pa, exact at
+1 atm and 111.67 K), Lv 510.8 kJ/kg, sigma 0.01292 N/m. Antoine fit 111.67-179 K, max error 0.29% in log10 p. The
+vapour cp is the NIST 1 atm gas value at 300 K (2235.9 J/kg/K). The column starts at its boiling point
+(p_sat = 1 atm), so it evaporates freely until the shock arrives, 0.0015 us later. The film model caps
+X_s at 0.999. Post-shock p exceeds the methane critical pressure (46 bar) at Ms 7 (60 bar) and Ms 10 (123 bar). The
+film model / p_sat are then outside their range, as they already are for dodecane (pc 18 bar) from Ms 5 up.
+
+**JL4 ignition delay is wrong for this problem.** Constant-volume ignition delay of phi = 1 CH4/air (Cantera, search to
+10 ms, `bin/opt_validation/ch4_1224`):
+
+| state | T [K] | p [bar] | JL4 [us] | GRI-Mech 3.0 [us] | drm19 [us] |
+|---|---|---|---|---|---|
+| Ms 3, stagnation | 1014 | 10.5 | 8.1 | no ignition | no ignition |
+| Ms 5, post-shock | 1535 | 30 | 0.038 | 46.4 | 59.5 |
+| Ms 5, stagnation | 2311 | 30 | 0.0031 | 0.43 | 0.53 |
+| Ms 7, post-shock | 2619 | 60 | 0.0011 | 0.090 | 0.106 |
+
+JL4 (a global flame mechanism) ignites 85-1200 times too early. With GRI-Mech 3.0, nothing ignites within the run
+times (Ms 5 stops at 0.13 us), except near the stagnation point at Ms 7-10. The JL4 decks are cheap and exercise the
+whole reacting pipeline, but they do not answer "does it ignite". drm19 (21 species, 84 reactions, reduced from GRI
+3.0) is within 5-28% of GRI-Mech 3.0 at the points above. It is the accurate option; its cost has not been measured.
+`chem.T_min = 600 K` holds for JL4: no ignition within 10 ms at 600 K at 2.4-123 bar.
+
+**Cost and layout.** Every job is 1 node with 64 ranks, as the regular N100 FuelDroplet jobs. `RunFDC_submit_all_CH4.sh`
+puts the jobs in 4 dependency chains (`CHAINS=4`), so at most 4 nodes are in use. Measured per-step cost, Ms 5 N100,
+2 ranks:
+
+| deck | binary | s/step |
+|---|---|---|
+| CH4 `_vap` | Nov builds (`-port`, `-fuel`, ab04e45bd) | 0.78 |
+| CH4 `_vap` | current tree (`-jl4`, `hydro2-2d-g++` 12-23, 988dea339 and later) | 3.07-3.2 |
+| CH4 `_vap`, `relax.sch20 = 1` | current tree | 0.90 |
+| CH4 `_vap_pele` | current tree | 3.48 (1.13 x vap) |
+| CH4 `_vap_chem` | current tree | 3.94 (1.28 x vap) |
+| CH4 `_vap_chem` | current tree, `relax.closure_newton = 1` (default since 2026-12-24) | 0.99 (2.46 with 0, same session) |
+| CH4 `_vap_chem` | + `ghost.skip_stage_refill = 1` (set in the CH4 decks) | 0.80 (0.97 with 0, same session) |
+
+C12 and CH4 `_vap` cost the same per step. JL4 adds only 13-28%. The current tree is ~6 x the cost of the Nov builds,
+for two reasons, both from commit 988dea339 (2026-11-25, the 06 Cattaneo merge):
+1. the default isentropic + mass-specific-heat relaxation closure (`relax.sch20 = 0`) runs a regula falsi in every
+   cell. It averages 57 iterations per cell (never capped, always converged; instrumented copy in
+   `bin/bisect1224/wt_head_count`): about 3.5 x per step;
+2. the CFL is now summed over directions (`dt = cfl / sum_d (c + |u_d|)/dx_d`): dt 2.67e-11 vs 4.00e-11 at
+   `cfl = 0.3`, i.e. 1.5 x more steps.
+**Update 2026-12-24:** item 1 is fixed by `relax.closure_newton = 1`, now the default. It solves the same closure
+equation by Newton's method with the analytic derivative, from the acoustic guess
+sum(alpha_k p_k / rho_k c_k^2) / sum(alpha_k / rho_k c_k^2). It averages 1.36 evaluations per solve, never bisects, and
+is 2.4 x faster per step on the chem deck. It agrees with 0 to round-off: the same size as changing 2 to 4 ranks on
+the CH4 decks, 1e-12 on the Garrick shock tube, 3e-10 on 2D Laplace. `relax.closure_newton = 0` is bit-identical to
+the old binary. Files: `bin/opt_validation/closure_fast1224/`.
+Timeline, same session, one run at a time (Ms 5 N100, 2 ranks; `closure_fast1224/timeline/timeline.txt`):
+
+| build | `_vap` s/step | `_vap_chem` s/step | dt [s] | `_vap` h per simulated us |
+|---|---|---|---|---|
+| Nov (ab04e45bd) | 0.432 | (no JL4 build) | 3.95e-11 | 3.0 |
+| 12-24 morning, before the fix | 2.142 | 2.423 | 2.65e-11 | 22.4 |
+| Newton, mixture-pressure guess | | 1.016 | 2.63e-11 | |
+| Newton, acoustic guess + fast path | 0.536 | 0.985 | 2.65e-11 | 5.6 |
+| + `ghost.skip_stage_refill = 1` (set in the CH4 decks) | 0.436 | 0.80 | 2.65e-11 | 4.6 |
+
+**`ghost.skip_stage_refill = 1` (set in the CH4 `_vap_chem`/`_vap_pele` decks; solver default 0):** with SSP-RK3, AMReX calls the post-stage hook
+and then the RHS on the same stage state, and both ran FillGhost4BC (relaxation + EOS rebuild). The RHS now skips the
+second, so there are 4 fills per step instead of 6, and steps are 18% (chem) and 17% (vap) faster. `= 0` is
+bit-identical to before. 1 vs 0: round-off on the constant-property decks and 2D Laplace. On the pele/JL4 decks
+(T-dependent gamma, c_v), a few upstream-interface cells differ by eta <= 4.6e-8 at Ms 10. Garrick vs exact is
+unchanged (rho / u / p L1 0.098 / 0.479 / 0.180 %). It is NOT round-off on Marmottant shell decks (the second fill
+recomputes the viscous path-integrated jump and the shell rescale): FlowMarmottant/input_osc2d_unit, 200 steps, 1 vs
+0: pressure 16 %, eta 6.5e-4. So the solver default is 0 (user, 2026-12-24). Files: `closure_fast1224/skiprefill/` (`default/` for the runs
+after the switch).
+
+The Slurm estimates were rescaled from these timings (factors on `cost_hours`: chem 2.9, pele 2.7; before that
+3.5 / 3.2 and 7.6 / 6.7). Per job: chem 2.2-14.8 h, 31 h for all 6 chem jobs, ~17 h of wall time with 4 chains (Ms
+1.47 plus the Ms 7 job chained behind it); pele 2.0-13.8 h.
+
+Gate (2026-12-24): Ms 1.47, 5, 10, chem and pele, 30 steps on 2 ranks, rc 0, no NaN.
+
 ## Open questions for the user
 
+0. Methane (2026-12-24): keep JL4 (cheap, wrong ignition delay) or switch the methane decks to drm19? The closure
+   cost is fixed (`relax.closure_newton = 1`, 2026-12-24). Should the summed CFL (1.5 x more steps than Nov) be
+   revisited?
 1. Which binary produced the existing INCLINE no-vap / `_vap` results (pre- or post-2026-11-24 defaults)? This decides
    between rerunning vap with the `-dod` binary and generating with `--legacy-defaults`.
 2. Should the `--flame-tag` grad-rho proxy be used for the chem family? It is the only flame tag available, and it

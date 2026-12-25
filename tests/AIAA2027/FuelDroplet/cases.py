@@ -15,3 +15,8 @@ for _M in (1.47, 2.0, 3.0):
 # Tandem pair (2026-11-12): Ms 3 on two n-pentane columns, D = 10 um each (same as the single-column runs), 10 um
 # surface-to-surface gap (PAIR_GAP) along the shock direction; LONG layout.
 CASES += [("pentane", D_FUEL, 3.0, 3, 0, PAIR), ("pentane", D_FUEL, 3.0, 3, 1, PAIR)]
+
+# [2026-12-24] Liquid methane column (111.67 K, its 1 atm boiling point), the base decks of the AIAA2027_Chem methane /
+# JL4 study.  D/dx = 100 only (max_level 2), with and without vaporization (user: N100 only).
+for _M in (1.47, 2.0, 3.0, 5.0, 7.0, 10.0):
+    CASES += [("methane", D_FUEL, _M, 2, 0), ("methane", D_FUEL, _M, 2, 1)]

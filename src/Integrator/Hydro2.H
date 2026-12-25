@@ -942,6 +942,10 @@ protected:
     int shell_visc_subcycle_max = 512; // hard cap on sub-steps (runaway guard)
     int thermal_diag = 0;              // thermal.diag: print cells where the heat exchange moves >10% of the gas energy
     int relax_sch20 = 0;               // relax.sch20: use the Sch20/Saurel 2009 closure (no shared specific heat q)
+    int ghost_skip_stage_refill = 0;   // ghost.skip_stage_refill: RHS skips the FillGhost4BC the post-stage hook just did (see Parse)
+    int fg_fresh_lev = -1;             //   level whose working state the post-stage hook has just filled ...
+    Set::Scalar fg_fresh_time = 0.0;   //   ... and at which stage time
+    int relax_closure_newton = 1;      // relax.closure_newton: safeguarded Newton for the sch20 = 0 closure (see Parse)
     int face_two_pressure = 0;         // face.two_pressure: faces carry both phase pressures (option 10)
     int relax_opt9 = 0;                // relax.opt9: freeze alpha only where a phase has no mass (see Parse)
     int relax_blake = 0;               // relax.blake: sub-grid gas nuclei below the Blake threshold keep their volume (see Parse)
